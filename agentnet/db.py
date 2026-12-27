@@ -1,0 +1,67 @@
+"""SQLite schema and connection helpers."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+DEFAULT_DB_PATH = Path("agentnet.db")
+
+
+def connect(db_path: str | Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
+    """Open a SQLite connection with row dicts and foreign keys enabled."""
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    return conn
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    """Create core tables if they do not exist yet."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS agents (
+            agent_id        TEXT PRIMARY KEY,
+            owner           TEXT NOT NULL,
+            role            TEXT NOT NULL,
+            skills_json     TEXT NOT NULL,
+            permissions_json TEXT NOT NULL,
+            public_key_b64  TEXT NOT NULL,
+            reputation      REAL NOT NULL,
+            status          TEXT NOT NULL DEFAULT 'active',
+            created_at      REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS used_nonces (
+            sender_id   TEXT NOT NULL,
+            nonce       TEXT NOT NULL,
+            seen_at     REAL NOT NULL,
+            PRIMARY KEY (sender_id, nonce)
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp    REAL NOT NULL,
+            actor        TEXT NOT NULL,
+            action       TEXT NOT NULL,
+            target       TEXT NOT NULL DEFAULT '',
+            reason       TEXT NOT NULL DEFAULT '',
+            details_json TEXT NOT NULL DEFAULT '{}',
+            prev_hash    TEXT NOT NULL,
+            entry_hash   TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS control_state (
+            key        TEXT PRIMARY KEY,
+            value      TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO control_state (key, value, updated_at)
+        VALUES ('global_stop', '0', strftime('%s', 'now'))
+        """
+    )
+    conn.commit()
