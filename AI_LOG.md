@@ -53,3 +53,10 @@ An honest record of what AI generated, what went wrong, and what I changed or re
   - `test_planner_spec_is_passed_verbatim_to_tester_and_coder` broke after adding `should_stop` keyword arg to `LLMClient` methods; updated `SpyLLM` to accept `**kwargs`.
   - First real live run with `gemini-2.5-flash` returned HTTP 404 saying the model is deprecated for new users and recommending `gemini-3.5-flash-lite`. The failure was caught cleanly as `API_ERROR` with no key leaked and no reputation changes. Updated `DEFAULT_GEMINI_MODEL` in `agentnet/llm.py` to `gemini-3.5-flash-lite` and re-ran live (`7/7` valid tester tests, `20/20` hidden tests passed, `COMPLETED`).
 - **Changed / rejected by user:** Mock remains the default; live mode only runs with explicit `--llm live`. `.env` was never read, printed, or logged.
+
+## Phase 6: Docs and Submission Verification (27 Dec 2026)
+
+- **Generated:** `demo.py`, `README.md`, `DESIGN.md`, `docs/proposal.pdf` (1 page, ~187 KB, rendered via headless Edge), `docs/demo_script.md`, `docs/submission_notes.md`.
+- **Issues / fixes:**
+  - First render of `docs/proposal.pdf` spilled ~5 lines onto page 2; tightened page margins, font size, and table padding so it fits cleanly on 1 page.
+- **Changed / rejected by user:** *(none — reviewed `AI_LOG.md` for accuracy; no invented rejections added)*
