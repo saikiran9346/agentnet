@@ -106,7 +106,7 @@ def parse_duration(text: str) -> int:
 
 
 def test_api_failure_never_leaks_key_and_does_not_change_reputation(monkeypatch):
-    secret = "AIzaSyFAKE_SUPER_SECRET_KEY_999"
+    secret = "FAKE-TEST-KEY-999"
     monkeypatch.setattr(
         requests,
         "post",
