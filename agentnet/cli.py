@@ -10,7 +10,8 @@ from agentnet.attacks import (
     run_fake_reviews_attack,
     run_impersonation_attack,
 )
-from agentnet.audit import latest_hash, verify_chain
+from agentnet.audit import format_event_plain, latest_hash, read_events, verify_chain
+from agentnet.control import resume_agent, resume_all, stop_agent, stop_all
 from agentnet.crypto import (
     generate_keypair,
     load_private_key_pem,
@@ -19,7 +20,14 @@ from agentnet.crypto import (
 )
 from agentnet.db import DEFAULT_DB_PATH, connect, init_db
 from agentnet.llm import LLMClient
-from agentnet.registry import STARTING_REPUTATION, enroll_owner, list_agents, list_owners, register_agent
+from agentnet.registry import (
+    STARTING_REPUTATION,
+    enroll_owner,
+    get_agent,
+    list_agents,
+    list_owners,
+    register_agent,
+)
 from agentnet.reputation import apply_task_reputation
 from agentnet.teamwork import run_teamwork_task
 
@@ -180,25 +188,82 @@ def seed_demo_team(conn):
 def cmd_run_teamwork(args: argparse.Namespace) -> int:
     conn = connect(":memory:") if args.db == ":memory:" else connect(args.db)
     init_db(conn)
+    if get_agent(conn, "planner-1") is not None:
+        print("This database already has demo agents (private keys are not stored in SQLite).")
+        print("Pass a fresh --db path (for example: --db demo_run.db) to start a new teamwork run.")
+        _print_tip(conn)
+        return 1
+
     agent_keys = seed_demo_team(conn)
+    slow_delay = 2.5 if args.slow else 0.0
+    if args.slow:
+        print(f"Running in --slow mode on {args.db} (2.5s pause between stages). Stop from another terminal!", flush=True)
     result = run_teamwork_task(
         conn,
         agent_keys=agent_keys,
         llm=LLMClient(mode=args.mode, scenario=args.scenario),
+        slow_delay=slow_delay,
+        on_progress=(lambda line: print(f"  [live] {line}", flush=True)) if args.slow else None,
     )
     rep_changes = apply_task_reputation(conn, result)
     print(f"Task {result['task_id']} finished with status={result['status'].upper()}")
-    for line in result["transcript"]:
-        print(f"  - {line}")
-    print("Coder discovery decisions:")
-    for d in result["coder_decisions"]:
-        mark = "ELIGIBLE" if d["eligible"] else "SKIPPED "
-        print(f"  [{mark}] {d['agent_id']} (rep={d['reputation']:.1f}): {d['reason']}")
-    print("Reputation changes:")
-    for ch in rep_changes:
-        print(f"  {ch['agent_id']:<12} {ch['before']:5.1f} -> {ch['after']:5.1f} ({ch['delta']:+.1f})  {ch['reason']}")
+    if not args.slow:
+        for line in result["transcript"]:
+            print(f"  - {line}")
+    if result["coder_decisions"]:
+        print("Coder discovery decisions:")
+        for d in result["coder_decisions"]:
+            mark = "ELIGIBLE" if d["eligible"] else "SKIPPED "
+            print(f"  [{mark}] {d['agent_id']} (rep={d['reputation']:.1f}): {d['reason']}")
+    if rep_changes:
+        print("Reputation changes:")
+        for ch in rep_changes:
+            print(f"  {ch['agent_id']:<12} {ch['before']:5.1f} -> {ch['after']:5.1f} ({ch['delta']:+.1f})  {ch['reason']}")
+    elif result.get("interrupted"):
+        print("Reputation changes: NONE (task was interrupted by human stop).")
     _print_tip(conn)
+    if result.get("interrupted"):
+        return 2
     return 0 if result["passed_hidden"] or args.scenario == "bad_coder" else 1
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    conn = connect(args.db)
+    init_db(conn)
+    if args.all:
+        stop_all(conn, reason=args.reason)
+        print(f"GLOBAL STOP activated ({args.reason}). All agents marked stopped.")
+    else:
+        stop_agent(conn, args.agent, reason=args.reason)
+        print(f"Stopped agent '{args.agent}' ({args.reason}).")
+    _print_tip(conn)
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    conn = connect(args.db)
+    init_db(conn)
+    if args.all:
+        resume_all(conn, reason=args.reason)
+        print(f"GLOBAL RESUME activated ({args.reason}). All agents marked active.")
+    else:
+        resume_agent(conn, args.agent, reason=args.reason)
+        print(f"Resumed agent '{args.agent}' ({args.reason}).")
+    _print_tip(conn)
+    return 0
+
+
+def cmd_log(args: argparse.Namespace) -> int:
+    conn = connect(args.db)
+    init_db(conn)
+    events = read_events(conn, task_id=args.task, agent_id=args.agent, limit=args.limit)
+    if not events:
+        print("No matching audit events.")
+    else:
+        for ev in events:
+            print(format_event_plain(ev))
+    _print_tip(conn)
+    return 0
 
 
 def cmd_attack(args: argparse.Namespace) -> int:
@@ -276,7 +341,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_team = sub.add_parser("run-teamwork", help="Run the 3-agent teamwork demo on a fresh DB.")
     p_team.add_argument("--mode", default="mock", choices=["mock", "live"])
     p_team.add_argument("--scenario", default="normal", choices=["normal", "wrong_tester", "bad_coder"])
+    p_team.add_argument("--slow", action="store_true", help="Pause between stages so stop can be demoed live.")
     p_team.set_defaults(func=cmd_run_teamwork)
+
+    p_stop = sub.add_parser("stop", help="Stop one agent or all agents immediately.")
+    stop_group = p_stop.add_mutually_exclusive_group(required=True)
+    stop_group.add_argument("--agent", default=None)
+    stop_group.add_argument("--all", action="store_true")
+    p_stop.add_argument("--reason", default="manual stop command")
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_resume = sub.add_parser("resume", help="Resume one stopped agent or all agents.")
+    res_group = p_resume.add_mutually_exclusive_group(required=True)
+    res_group.add_argument("--agent", default=None)
+    res_group.add_argument("--all", action="store_true")
+    p_resume.add_argument("--reason", default="manual resume command")
+    p_resume.set_defaults(func=cmd_resume)
+
+    p_log = sub.add_parser("log", help="Show plain-English audit log entries.")
+    p_log.add_argument("--task", default=None, help="Filter by task ID.")
+    p_log.add_argument("--agent", default=None, help="Filter by agent ID.")
+    p_log.add_argument("--limit", type=int, default=None, help="Show only the last N matching entries.")
+    p_log.set_defaults(func=cmd_log)
 
     p_attack = sub.add_parser("attack", help="Run one of the three attack scenarios.")
     p_attack.add_argument("name", choices=["impersonation", "fake-reviews", "bad-work"])

@@ -118,6 +118,16 @@ def apply_task_reputation(conn: sqlite3.Connection, task_result: dict[str, Any])
     Positive credits between any owner pair count toward MAX_CREDITS_PER_OWNER_PAIR
     (shared with review credits).
     """
+    if task_result.get("status") == "stopped" or task_result.get("interrupted"):
+        log_event(
+            conn,
+            actor="reputation",
+            action="reputation_skipped",
+            target=task_result.get("task_id", ""),
+            reason="task was interrupted by human stop; no reputation gained or lost",
+        )
+        return []
+
     task_id = task_result["task_id"]
     planner = task_result["planner"]
     coder = task_result["coder"]

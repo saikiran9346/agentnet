@@ -48,6 +48,10 @@ class ReplayError(SecurityError):
     """Raised when a (sender_id, nonce) pair has already been seen."""
 
 
+class AgentStoppedError(SecurityError):
+    """Raised when a stopped agent (or any agent during global stop) tries to send a message."""
+
+
 def canonical_json(data: Any) -> bytes:
     """Serialize data deterministically so signatures verify consistently."""
     return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
@@ -311,8 +315,21 @@ def verify_envelope(
     except (TypeError, ValueError) as exc:
         raise InvalidSignatureError("timestamp must be a number.") from exc
 
+    global_stop_row = conn.execute(
+        "SELECT value FROM control_state WHERE key = 'global_stop'"
+    ).fetchone()
+    if global_stop_row and global_stop_row["value"] == "1":
+        log_event(
+            conn,
+            actor=sender_id,
+            action="message_rejected",
+            target=msg_type,
+            reason="blocked because global stop is active",
+        )
+        raise AgentStoppedError("Global stop is active; messages are blocked.")
+
     row = conn.execute(
-        "SELECT public_key_b64 FROM agents WHERE agent_id = ?",
+        "SELECT public_key_b64, status FROM agents WHERE agent_id = ?",
         (sender_id,),
     ).fetchone()
     if row is None:
@@ -324,6 +341,16 @@ def verify_envelope(
             reason="unknown agent id",
         )
         raise UnknownAgentError(f"Unknown sender_id: {sender_id}")
+
+    if row["status"] != "active":
+        log_event(
+            conn,
+            actor=sender_id,
+            action="message_rejected",
+            target=msg_type,
+            reason=f"blocked because agent status is '{row['status']}'",
+        )
+        raise AgentStoppedError(f"Agent '{sender_id}' is stopped and cannot send messages.")
 
     current_time = time.time() if now is None else float(now)
     age = current_time - ts

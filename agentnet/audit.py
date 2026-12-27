@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import hashlib
 import json
 import sqlite3
@@ -131,3 +132,75 @@ def verify_chain(
         )
 
     return True, f"Audit chain OK ({len(rows)} entries).", current
+
+
+def read_events(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str | None = None,
+    agent_id: str | None = None,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Read audit events with optional task and agent filters."""
+    rows = conn.execute(
+        """
+        SELECT id, timestamp, actor, action, target, reason, details_json, prev_hash, entry_hash
+        FROM audit_log
+        ORDER BY id ASC
+        """
+    ).fetchall()
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        details = json.loads(row["details_json"])
+        if task_id:
+            in_target = row["target"] == task_id
+            in_details = details.get("task_id") == task_id or details.get("ref") == task_id
+            if not (in_target or in_details):
+                continue
+        if agent_id:
+            in_actor = row["actor"] == agent_id
+            in_target = row["target"] == agent_id
+            in_details = agent_id in (
+                details.get("planner"),
+                details.get("coder"),
+                details.get("tester"),
+            )
+            decisions = details.get("decisions")
+            in_decisions = isinstance(decisions, list) and any(
+                d.get("agent_id") == agent_id for d in decisions
+            )
+            if not (in_actor or in_target or in_details or in_decisions):
+                continue
+        results.append(
+            {
+                "id": row["id"],
+                "timestamp": row["timestamp"],
+                "actor": row["actor"],
+                "action": row["action"],
+                "target": row["target"],
+                "reason": row["reason"],
+                "details": details,
+                "prev_hash": row["prev_hash"],
+                "entry_hash": row["entry_hash"],
+            }
+        )
+
+    if limit is not None and limit > 0:
+        results = results[-limit:]
+    return results
+
+
+def format_event_plain(event: dict[str, Any]) -> str:
+    """Render one audit row as a plain English sentence."""
+    ts_str = datetime.fromtimestamp(event["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
+    actor = event["actor"]
+    action = event["action"].replace("_", " ")
+    target = event["target"]
+    reason = event["reason"]
+    sentence = f"[{ts_str}] #{event['id']} {actor} -> {action}"
+    if target:
+        sentence += f" ({target})"
+    if reason:
+        sentence += f": {reason}"
+    return sentence
