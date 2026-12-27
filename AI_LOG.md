@@ -89,3 +89,14 @@ An honest record of what AI generated, what went wrong, and what I changed or re
 - **Generated / refactored:** Added `agentnet/task_spec.py` (`RoleRequirement`, `TaskSpec`); moved `PARSE_DURATION_TASK` and task mock fixtures into `tasks/parse_duration/spec.py`; made `agentnet/llm.py` task-agnostic (zero `parse_duration` references); split `agentnet/teamwork.py` into small stage functions (`_discover_role`, `_send_and_verify`, `_run_planner_stage`, `_run_tester_stage`, `_run_coder_with_retry`); added shared `enroll_and_register()` helper in `agentnet/registry.py` reused by `cli.py` and `attacks.py`; noted in `DESIGN.md` that the owner-pair cap also slows honest repeat collaboration.
 - **Issues / fixes:** `SpyLLM` in `tests/test_discovery_teamwork.py` needed to forward `task=kwargs.get("task")` when calling `super().write_tests` / `super().write_code`. Fixed; all 40 tests, `demo.py`, and all 3 attacks match prior results apart from random seeds and IDs (e.g., `bad-work` caught `2/20` vs `5/20` depending on random seed, with identical reputation drops).
 - **Changed / rejected by user:** Requested no new tag until reviewing this refactor.
+
+## Second Task: `merge_intervals` (27 Dec 2026)
+
+- **Generated:** `tasks/merge_intervals/__init__.py`, `tasks/merge_intervals/spec.py` (`MERGE_INTERVALS_TASK`, reference solution, fixed + random hidden cases, mock replies with touching-interval bug on attempt 1), `tasks/__init__.py` (`TASKS` dict), `agentnet/cli.py` (`--task` flag on `run-teamwork`), and `tests/test_merge_intervals.py` (including nested list strict type matching test: `[[True, 2]]` and `[[1.0, 2]]` rejected against `[[1, 2]]`).
+- **Core modules untouched:** Made **zero edits** to `agentnet/teamwork.py`, `agentnet/llm.py`, `agentnet/sandbox.py`, or `agentnet/reputation.py`.
+- **Verification (44/44 pytest passing):**
+  - Mock `parse_duration`: `COMPLETED` (`6/6` tester, retry, `20/20` hidden, seed `1822231436`).
+  - Mock `merge_intervals`: `COMPLETED` (`6/6` tester, retry, `20/20` hidden, seed `3684674177`).
+  - Live `parse_duration` (`gemini-3.5-flash-lite`): **`FAILED`** (`8/8` valid tester cases passed on attempt 1, but `14/20` hidden tests passed, seed `1896634438` → `coder-a 30.0 -> 18.0`, `planner-1 30.0 -> 29.0`, `tester-1 30.0 -> 33.0`). Reported honestly rather than hidden or re-rolled.
+  - Live `merge_intervals` (`gemini-3.5-flash-lite`): **`COMPLETED`** (`8/8` valid tester cases, `20/20` hidden tests, seed `2065179795` → `coder-a 30.0 -> 40.0`, `planner-1 30.0 -> 34.0`, `tester-1 30.0 -> 35.0`).
+- **Changed / rejected by user:** Re-rendered `docs/proposal.pdf` and tagged `v3-submittable` first (`c4b1e74`); no tag on `merge_intervals` commit until user checks.

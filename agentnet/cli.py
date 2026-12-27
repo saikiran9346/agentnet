@@ -30,6 +30,7 @@ from agentnet.registry import (
 )
 from agentnet.reputation import apply_task_reputation
 from agentnet.teamwork import run_teamwork_task
+from tasks import TASKS
 
 
 def _split_csv(value: str) -> list[str]:
@@ -181,10 +182,12 @@ def cmd_run_teamwork(args: argparse.Namespace) -> int:
         _print_tip(conn)
         return 1
 
-    print(f"LLM mode: {llm.mode}" + (f" (model={llm.model})" if llm.mode == "live" else ""))
+    task_spec = TASKS[args.task]
+    print(f"Task: {task_spec.name} | LLM mode: {llm.mode}" + (f" (model={llm.model})" if llm.mode == "live" else ""))
     result = run_teamwork_task(
         conn,
         agent_keys=agent_keys,
+        task=task_spec,
         llm=llm,
         slow_delay=slow_delay,
         on_progress=(lambda line: print(f"  [live] {line}", flush=True)) if args.slow else None,
@@ -325,6 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.set_defaults(func=cmd_verify_log)
 
     p_team = sub.add_parser("run-teamwork", help="Run the 3-agent teamwork demo on a fresh DB.")
+    p_team.add_argument("--task", default="parse_duration", choices=sorted(TASKS.keys()), help="Task to run.")
     p_team.add_argument("--llm", default="mock", choices=["mock", "live"], help="Default is mock; pass --llm live for Gemini.")
     p_team.add_argument("--scenario", default="normal", choices=["normal", "wrong_tester", "bad_coder"])
     p_team.add_argument("--slow", action="store_true", help="Pause between stages so stop can be demoed live.")

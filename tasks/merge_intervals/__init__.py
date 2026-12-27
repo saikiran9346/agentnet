@@ -1,0 +1,1 @@
+"""Merge intervals task package."""

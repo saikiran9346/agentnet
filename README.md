@@ -20,7 +20,7 @@ No `.env` or API key is required for tests, the demo, or any attack command. **M
 ## Run tests & full demo
 
 ```powershell
-# Run all 40 unit/integration tests (offline, mock HTTP for LLM tests)
+# Run all 44 unit/integration tests (offline, mock HTTP for LLM tests)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Run full offline demo (teamwork, wrong-tester recovery, all 3 attacks, audit check)
@@ -42,14 +42,16 @@ Pass `--no-pause` to `demo.py` to skip the short pauses between sections.
 ## Teamwork commands (mock and live Gemini modes)
 
 ```powershell
-# Default offline mock mode (2 coders, 2 testers, all starting at 30.0)
-.\.venv\Scripts\python.exe -m agentnet.cli --db run1.db run-teamwork
+# Default offline mock mode (two tasks available via --task)
+.\.venv\Scripts\python.exe -m agentnet.cli --db run1.db run-teamwork --task parse_duration
+.\.venv\Scripts\python.exe -m agentnet.cli --db run2.db run-teamwork --task merge_intervals
 
 # Wrong-tester recovery demo (tester-1 caught wrong, tester-2 takes over)
-.\.venv\Scripts\python.exe -m agentnet.cli --db run2.db run-teamwork --scenario wrong_tester
+.\.venv\Scripts\python.exe -m agentnet.cli --db run3.db run-teamwork --task merge_intervals --scenario wrong_tester
 
 # Live Gemini mode (requires explicit --llm live and LLM_API_KEY in .env)
-.\.venv\Scripts\python.exe -m agentnet.cli --db live1.db run-teamwork --llm live
+.\.venv\Scripts\python.exe -m agentnet.cli --db live1.db run-teamwork --task parse_duration --llm live
+.\.venv\Scripts\python.exe -m agentnet.cli --db live2.db run-teamwork --task merge_intervals --llm live
 ```
 
 To enable live Gemini mode, create a local `.env` file (gitignored — never commit it):
