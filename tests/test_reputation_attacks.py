@@ -40,17 +40,19 @@ def test_fake_reviews_and_collusion_pair_cap_and_honest_ring_gap(conn):
     res = run_fake_reviews_attack(conn)
     by_case = {s["case"]: s for s in res["steps"]}
 
+    assert res["single_db"] is True
     assert by_case["self_review"]["blocked"] is True
     assert by_case["unlinked_review"]["blocked"] is True
     assert by_case["outsider_review"]["blocked"] is True
     assert by_case["same_owner_review"]["blocked"] is True
-    assert by_case["collusion_pair_cap_hit"]["blocked"] is True
+    assert by_case["collusion_point_cap_hit_review"]["blocked"] is True
+    assert by_case["collusion_point_cap_hit_task"]["blocked"] is True
 
-    # Two distinct colluding owners gain task + review credits up to the 3-credit eve:mallory cap, then stop.
-    assert res["coder_after_pair_cap"] == 42.0  # 30 + 10 (task 1) + 2 (review 1); task 2 & review 3 capped at 0
-    # planner-eve earned +4 on task 2 too because its task credit checked pair eve:dave (2/3), not eve:mallory (3/3).
-    assert res["planner_after"] == 40.0         # 30 + 4 (task 1) + 2 (review 2) + 4 (task 2 via eve:dave)
-    # Honest gap: adding a 3rd distinct owner unlocks a new pair budget.
+    # Two distinct colluding owners hit the 12.0-point pair cap (30 + 10 task + 2 review = 42.0), then stop.
+    assert res["coder_after_pair_cap"] == 42.0
+    # planner-b-eve earned +4 on task 1 and +4 on task 2 via pair eve:dave (8.0/12.0 points).
+    assert res["planner_after"] == 38.0
+    # Honest gap: adding a 3rd distinct owner (oscar) in the same DB unlocks a new 12.0-point pair budget.
     assert res["coder_after_ring"] > res["coder_after_pair_cap"]
 
 

@@ -7,6 +7,7 @@ import time
 from typing import Callable
 
 from agentnet.audit import log_event
+from agentnet.crypto import normalize_id
 from agentnet.registry import get_agent
 
 
@@ -24,7 +25,7 @@ def is_agent_stopped(conn: sqlite3.Connection, agent_id: str) -> bool:
         return True
     row = conn.execute(
         "SELECT status FROM agents WHERE agent_id = ?",
-        (agent_id,),
+        (normalize_id(agent_id),),
     ).fetchone()
     return bool(row and row["status"] == "stopped")
 
@@ -37,16 +38,17 @@ def stop_agent(
     reason: str = "manual stop command",
 ) -> dict:
     """Stop one registered agent immediately and log the decision."""
-    agent = get_agent(conn, agent_id)
+    aid = normalize_id(agent_id)
+    agent = get_agent(conn, aid)
     if agent is None:
-        raise ValueError(f"Unknown agent '{agent_id}'.")
+        raise ValueError(f"Unknown agent '{aid}'.")
     conn.execute(
         "UPDATE agents SET status = 'stopped' WHERE agent_id = ?",
-        (agent_id,),
+        (aid,),
     )
     conn.commit()
-    log_event(conn, actor=actor, action="agent_stopped", target=agent_id, reason=reason)
-    return {"agent_id": agent_id, "status": "stopped"}
+    log_event(conn, actor=actor, action="agent_stopped", target=aid, reason=reason)
+    return {"agent_id": aid, "status": "stopped"}
 
 
 def resume_agent(
@@ -57,16 +59,17 @@ def resume_agent(
     reason: str = "manual resume command",
 ) -> dict:
     """Re-enable a stopped agent and log the decision."""
-    agent = get_agent(conn, agent_id)
+    aid = normalize_id(agent_id)
+    agent = get_agent(conn, aid)
     if agent is None:
-        raise ValueError(f"Unknown agent '{agent_id}'.")
+        raise ValueError(f"Unknown agent '{aid}'.")
     conn.execute(
         "UPDATE agents SET status = 'active' WHERE agent_id = ?",
-        (agent_id,),
+        (aid,),
     )
     conn.commit()
-    log_event(conn, actor=actor, action="agent_resumed", target=agent_id, reason=reason)
-    return {"agent_id": agent_id, "status": "active"}
+    log_event(conn, actor=actor, action="agent_resumed", target=aid, reason=reason)
+    return {"agent_id": aid, "status": "active"}
 
 
 def stop_all(

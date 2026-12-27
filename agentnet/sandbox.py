@@ -13,12 +13,16 @@ Honest security limitation:
 This is a lightweight subprocess boundary, NOT an OS container or sandbox.
 Malicious Python code running in the child process could still read files
 accessible to the current user (such as private key files or the SQLite DB).
+The per-run stdout marker stops accidental prints and naive spoofing, but
+cannot stop malicious code inside the same Python process from inspecting
+runner frames/locals to read the marker or overriding stdout.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -27,38 +31,62 @@ from typing import Any, Callable
 
 DEFAULT_TIMEOUT_SECONDS = 3.0
 
-# Runner script executed in the child process via `python -c`.
-# Notice it receives ONLY `code`, `func_name`, and `inputs` — never expected answers.
+# Runner script executed in the child process via `python -I -c`.
+# Notice it receives ONLY `code`, `func_name`, `inputs`, and a random stdout `marker`
+# — never expected answers. Agent stdout is redirected so stray prints don't corrupt output.
 _RUNNER_SCRIPT = r"""
-import json, sys, traceback
+import contextlib, io, json, sys
 
 payload = json.loads(sys.stdin.read())
 code = payload["code"]
 func_name = payload["func_name"]
 inputs = payload["inputs"]
+marker = payload["marker"]
 
+real_stdout = sys.stdout
+buf = io.StringIO()
 namespace = {}
 try:
-    exec(compile(code, "<agent_submission>", "exec"), namespace)
+    with contextlib.redirect_stdout(buf):
+        exec(compile(code, "<agent_submission>", "exec"), namespace)
 except Exception as exc:
-    print(json.dumps({"compile_error": f"{type(exc).__name__}: {exc}"}))
+    real_stdout.write(marker + json.dumps({"compile_error": f"{type(exc).__name__}: {exc}"}) + "\n")
+    real_stdout.flush()
     sys.exit(0)
 
 func = namespace.get(func_name)
 if not callable(func):
-    print(json.dumps({"compile_error": f"Missing callable '{func_name}'."}))
+    real_stdout.write(marker + json.dumps({"compile_error": f"Missing callable '{func_name}'."}) + "\n")
+    real_stdout.flush()
     sys.exit(0)
 
 results = []
 for raw_input in inputs:
     try:
-        value = func(raw_input)
+        with contextlib.redirect_stdout(buf):
+            value = func(raw_input)
         results.append({"ok": True, "value": value})
     except Exception as exc:
         results.append({"ok": False, "error_type": type(exc).__name__, "error": str(exc)})
 
-print(json.dumps({"results": results}))
+real_stdout.write(marker + json.dumps({"results": results}) + "\n")
+real_stdout.flush()
 """
+
+
+def _values_match(actual: Any, expected: Any) -> bool:
+    """Compare values strictly by Python type as well as value (so True != 1 and 1.0 != 1)."""
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _values_match(a, e) for a, e in zip(actual, expected)
+        )
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _values_match(actual[k], expected[k]) for k in expected
+        )
+    return actual == expected
 
 
 def build_clean_env() -> dict[str, str]:
@@ -92,11 +120,13 @@ def run_function_inputs(
     - {"status": "stopped", "error": str}
     - {"status": "runtime_error", "error": str}
     """
+    marker = f"__AGENTNET_OUT_{secrets.token_hex(16)}__:"
     child_payload = json.dumps(
         {
             "code": code,
             "func_name": func_name,
             "inputs": inputs,
+            "marker": marker,
         }
     )
 
@@ -141,9 +171,12 @@ def run_function_inputs(
             "error": (stderr.strip() or f"Process exited with code {proc.returncode}."),
         }
 
+    marked_lines = [line for line in stdout.splitlines() if line.startswith(marker)]
+    if not marked_lines:
+        return {"status": "runtime_error", "error": "Runner output missing integrity marker."}
     try:
-        parsed = json.loads(stdout.strip().splitlines()[-1])
-    except (IndexError, json.JSONDecodeError) as exc:
+        parsed = json.loads(marked_lines[-1][len(marker) :])
+    except json.JSONDecodeError as exc:
         return {"status": "runtime_error", "error": f"Malformed runner output: {exc}"}
 
     if "compile_error" in parsed:
@@ -205,15 +238,15 @@ def evaluate_cases(
                 )
         else:
             expected_val = case["expected"]
-            if actual["ok"] and actual["value"] == expected_val:
+            if actual["ok"] and _values_match(actual["value"], expected_val):
                 passed_count += 1
             else:
                 failures.append(
                     {
                         "input": inp,
-                        "expected": repr(expected_val),
+                        "expected": f"{expected_val!r} ({type(expected_val).__name__})",
                         "actual": (
-                            repr(actual["value"])
+                            f"{actual['value']!r} ({type(actual['value']).__name__})"
                             if actual["ok"]
                             else f"raised {actual['error_type']}: {actual['error']}"
                         ),

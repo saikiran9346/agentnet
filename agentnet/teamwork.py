@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import secrets
 import sqlite3
 import time
 import uuid
@@ -26,10 +28,13 @@ from tasks.parse_duration.spec import (
 # Validate tester cases directly against the single trusted reference implementation.
 
 
+MIN_TESTER_CASES = 4
+
+
 def _validate_tester_cases(
     cases: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Check that every test case written by the tester agrees with the reference solution."""
+    """Validate that tester cases are non-trivial (>=4 distinct, >=1 error) and match reference."""
     if not isinstance(cases, list) or not cases:
         return {
             "status": "ok",
@@ -39,6 +44,8 @@ def _validate_tester_cases(
             "failures": [{"reason": "Tester returned no valid test cases."}],
         }
 
+    distinct_inputs: set[str] = set()
+    has_error_case = False
     failures: list[dict[str, Any]] = []
     passed_count = 0
     for case in cases:
@@ -46,6 +53,7 @@ def _validate_tester_cases(
             failures.append({"reason": f"Malformed test case: {case!r}"})
             continue
         inp = case["input"]
+        distinct_inputs.add(json.dumps(inp, sort_keys=True, default=repr))
         try:
             actual = reference_parse_duration(inp)
             actual_err: str | None = None
@@ -54,6 +62,7 @@ def _validate_tester_cases(
             actual_err = type(exc).__name__
 
         if "raises" in case:
+            has_error_case = True
             if actual_err == case["raises"]:
                 passed_count += 1
             else:
@@ -65,22 +74,35 @@ def _validate_tester_cases(
                     }
                 )
         elif "expected" in case:
-            if actual_err is None and actual == case["expected"]:
+            if actual_err is None and type(actual) is type(case["expected"]) and actual == case["expected"]:
                 passed_count += 1
             else:
                 failures.append(
                     {
                         "input": inp,
-                        "expected": repr(case["expected"]),
-                        "actual": f"raised {actual_err}" if actual_err else repr(actual),
+                        "expected": f"{case['expected']!r} ({type(case['expected']).__name__})",
+                        "actual": (
+                            f"raised {actual_err}"
+                            if actual_err
+                            else f"{actual!r} ({type(actual).__name__})"
+                        ),
                     }
                 )
         else:
             failures.append({"reason": f"Test case missing 'expected' or 'raises': {case!r}"})
 
+    if len(distinct_inputs) < MIN_TESTER_CASES:
+        failures.append(
+            {
+                "reason": f"Need at least {MIN_TESTER_CASES} distinct test inputs (got {len(distinct_inputs)})."
+            }
+        )
+    if not has_error_case:
+        failures.append({"reason": "Tester suite must include at least 1 error ('raises') case."})
+
     return {
         "status": "ok",
-        "passed": passed_count == len(cases),
+        "passed": passed_count == len(cases) and not failures,
         "passed_count": passed_count,
         "total": len(cases),
         "failures": failures,
@@ -111,6 +133,7 @@ def _save_task(
     attempts: int,
     tester_valid: bool,
     passed_hidden: bool,
+    hidden_seed: int | None,
     summary: str,
     created_at: float,
 ) -> None:
@@ -119,8 +142,8 @@ def _save_task(
         """
         INSERT INTO tasks
             (task_id, name, planner_id, coder_id, tester_id, rejected_tester_id,
-             status, attempts, tester_valid, passed_hidden, summary, created_at, completed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             status, attempts, tester_valid, passed_hidden, hidden_seed, summary, created_at, completed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             task_id,
@@ -133,6 +156,7 @@ def _save_task(
             attempts,
             int(tester_valid),
             int(passed_hidden),
+            hidden_seed,
             summary,
             created_at,
             now,
@@ -147,7 +171,7 @@ def run_teamwork_task(
     agent_keys: dict[str, Ed25519PrivateKey],
     llm: LLMClient | None = None,
     min_reputation: float = DEFAULT_MIN_REPUTATION,
-    hidden_seed: int | None = 42,
+    hidden_seed: int | None = None,
     should_stop: Callable[[], bool] | None = None,
     coder_code_override: str | None = None,
     slow_delay: float = 0.0,
@@ -160,6 +184,7 @@ def run_teamwork_task(
     """
     llm = llm or LLMClient(mode="mock")
     task_id = f"task-{uuid.uuid4().hex[:8]}"
+    used_seed = secrets.randbits(32) if hidden_seed is None else int(hidden_seed)
     created_at = round(time.time(), 6)
     transcript: list[str] = []
     active_ids: list[str] = []
@@ -207,6 +232,7 @@ def run_teamwork_task(
                 attempts=attempts,
                 tester_valid=tester_valid,
                 passed_hidden=False,
+                hidden_seed=used_seed,
                 summary=f"{status_name}: {reason}",
                 created_at=created_at,
             )
@@ -242,6 +268,7 @@ def run_teamwork_task(
             "tester_eval": None,
             "tester_ref_check": None,
             "hidden_eval": None,
+            "hidden_seed": used_seed,
             "passed_hidden": False,
             "transcript": transcript,
         }
@@ -460,7 +487,7 @@ def run_teamwork_task(
 
         # 6. Final authority: system-owned hidden tests (fixed + random inputs, answers stay in parent)
         check_stop("hidden_tests")
-        hidden_cases = build_hidden_cases(seed=hidden_seed)
+        hidden_cases = build_hidden_cases(seed=used_seed)
         hidden_eval = evaluate_cases(code, FUNC_NAME, hidden_cases, should_stop=stop_fn)
         if hidden_eval["status"] == "stopped":
             raise InterruptedError("Stopped during hidden-test execution.")
@@ -473,10 +500,10 @@ def run_teamwork_task(
     status = "completed" if passed_hidden else "failed"
     summary = (
         f"hidden={hidden_eval['passed_count']}/{hidden_eval['total']} "
-        f"tester_valid={tester_valid} attempts={attempts} status={status}"
+        f"seed={used_seed} tester_valid={tester_valid} attempts={attempts} status={status}"
     )
     emit(
-        f"Hidden tests (incl. random inputs): {hidden_eval['passed_count']}/{hidden_eval['total']} -> {status.upper()}."
+        f"Hidden tests (seed={used_seed}, incl. random inputs): {hidden_eval['passed_count']}/{hidden_eval['total']} -> {status.upper()}."
     )
 
     _save_task(
@@ -490,6 +517,7 @@ def run_teamwork_task(
         attempts=attempts,
         tester_valid=tester_valid,
         passed_hidden=passed_hidden,
+        hidden_seed=used_seed,
         summary=summary,
         created_at=created_at,
     )
@@ -504,6 +532,7 @@ def run_teamwork_task(
             "planner": planner["agent_id"],
             "coder": coder["agent_id"],
             "tester": tester["agent_id"],
+            "hidden_seed": used_seed,
             "hidden_status": hidden_eval["status"],
             "hidden_failures": hidden_eval["failures"][:5],
         },
@@ -526,6 +555,7 @@ def run_teamwork_task(
         "tester_eval": tester_eval,
         "tester_ref_check": ref_check,
         "hidden_eval": hidden_eval,
+        "hidden_seed": used_seed,
         "passed_hidden": passed_hidden,
         "transcript": transcript,
     }

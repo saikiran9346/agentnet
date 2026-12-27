@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import secrets
 import sqlite3
 import time
 import uuid
@@ -92,6 +93,11 @@ def load_private_key_pem(pem_bytes: bytes) -> Ed25519PrivateKey:
     return key
 
 
+def normalize_id(identifier: str) -> str:
+    """Case-insensitive canonical identifier for owners and agents."""
+    return str(identifier).strip().lower()
+
+
 def sign_owner_authorization(
     owner_private_key: Ed25519PrivateKey,
     *,
@@ -105,9 +111,11 @@ def sign_owner_authorization(
     timestamp: float | None = None,
 ) -> dict[str, Any]:
     """Sign an owner's approval to register a specific agent profile and public key."""
+    oid = normalize_id(owner_id)
+    aid = normalize_id(agent_id)
     payload = {
-        "owner_id": owner_id.strip(),
-        "agent_id": agent_id.strip(),
+        "owner_id": oid,
+        "agent_id": aid,
         "role": role.strip().lower(),
         "skills": sorted({str(s).strip().lower() for s in skills if str(s).strip()}),
         "permissions": sorted({str(p).strip().lower() for p in permissions if str(p).strip()}),
@@ -115,7 +123,7 @@ def sign_owner_authorization(
     }
     return sign_envelope(
         owner_private_key,
-        sender_id=owner_id.strip(),
+        sender_id=oid,
         msg_type="agent_registration",
         payload=payload,
         nonce=nonce,
@@ -146,17 +154,19 @@ def verify_owner_authorization(
             f"Owner authorization missing fields: {', '.join(missing)}"
         )
 
-    owner_id = str(auth_envelope["sender_id"]).strip()
-    if owner_id != expected_owner.strip():
+    owner_id = normalize_id(auth_envelope["sender_id"])
+    exp_owner = normalize_id(expected_owner)
+    exp_agent = normalize_id(expected_agent_id)
+    if owner_id != exp_owner:
         log_event(
             conn,
             actor=owner_id or "unknown",
             action="registration_rejected",
-            target=expected_agent_id,
-            reason=f"owner mismatch: claimed '{expected_owner}' but signed by '{owner_id}'",
+            target=exp_agent,
+            reason=f"owner mismatch: claimed '{exp_owner}' but signed by '{owner_id}'",
         )
         raise InvalidSignatureError(
-            f"Owner mismatch: registration claims '{expected_owner}', envelope sender is '{owner_id}'."
+            f"Owner mismatch: registration claims '{exp_owner}', envelope sender is '{owner_id}'."
         )
 
     if str(auth_envelope["msg_type"]) != "agent_registration":
@@ -171,7 +181,7 @@ def verify_owner_authorization(
             conn,
             actor=owner_id,
             action="registration_rejected",
-            target=expected_agent_id,
+            target=exp_agent,
             reason="unenrolled owner",
         )
         raise UnknownAgentError(f"Owner '{owner_id}' is not enrolled.")
@@ -188,7 +198,7 @@ def verify_owner_authorization(
             conn,
             actor=owner_id,
             action="registration_rejected",
-            target=expected_agent_id,
+            target=exp_agent,
             reason=f"stale owner authorization (age={age:.1f}s)",
         )
         raise StaleMessageError(f"Owner authorization timestamp outside window ({age:.1f}s).")
@@ -207,15 +217,15 @@ def verify_owner_authorization(
             conn,
             actor=owner_id,
             action="registration_rejected",
-            target=expected_agent_id,
+            target=exp_agent,
             reason="invalid owner Ed25519 signature",
             details={"nonce": nonce},
         )
         raise InvalidSignatureError(f"Invalid owner signature for '{owner_id}'.") from exc
 
     expected_payload = {
-        "owner_id": expected_owner.strip(),
-        "agent_id": expected_agent_id.strip(),
+        "owner_id": exp_owner,
+        "agent_id": exp_agent,
         "role": expected_role.strip().lower(),
         "skills": sorted(expected_skills),
         "permissions": sorted(expected_permissions),
@@ -226,16 +236,15 @@ def verify_owner_authorization(
             conn,
             actor=owner_id,
             action="registration_rejected",
-            target=expected_agent_id,
+            target=exp_agent,
             reason="owner authorization payload does not match registration request",
         )
         raise InvalidSignatureError("Owner authorization does not match requested agent profile.")
 
-    nonce_sender = f"owner:{owner_id}"
     try:
         conn.execute(
-            "INSERT INTO used_nonces (sender_id, nonce, seen_at) VALUES (?, ?, ?)",
-            (nonce_sender, nonce, current_time),
+            "INSERT INTO used_nonces (namespace, sender_id, nonce, seen_at) VALUES ('owner', ?, ?, ?)",
+            (owner_id, nonce, current_time),
         )
         conn.commit()
     except sqlite3.IntegrityError as exc:
@@ -243,7 +252,7 @@ def verify_owner_authorization(
             conn,
             actor=owner_id,
             action="registration_rejected",
-            target=expected_agent_id,
+            target=exp_agent,
             reason="replayed owner authorization nonce",
             details={"nonce": nonce},
         )
@@ -272,7 +281,7 @@ def sign_envelope(
 ) -> dict[str, Any]:
     """Build and Ed25519-sign a message envelope with a fresh nonce."""
     body = {
-        "sender_id": sender_id,
+        "sender_id": normalize_id(sender_id),
         "msg_type": msg_type,
         "payload": payload,
         "nonce": nonce or uuid.uuid4().hex,
@@ -291,6 +300,7 @@ def verify_envelope(
     max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
     record_nonce: bool = True,
     now: float | None = None,
+    namespace: str = "agent",
 ) -> dict[str, Any]:
     """Verify sender registration, timestamp freshness, Ed25519 signature, and nonce.
 
@@ -304,7 +314,7 @@ def verify_envelope(
     if missing:
         raise InvalidSignatureError(f"Envelope missing required fields: {', '.join(missing)}")
 
-    sender_id = str(envelope["sender_id"])
+    sender_id = normalize_id(envelope["sender_id"])
     msg_type = str(envelope["msg_type"])
     nonce = str(envelope["nonce"])
     if not sender_id or not msg_type or not nonce:
@@ -369,6 +379,7 @@ def verify_envelope(
         public_key = load_public_key(row["public_key_b64"])
         signature = base64.b64decode(envelope["signature"].encode("ascii"), validate=True)
         body = _envelope_body(envelope)
+        body["sender_id"] = normalize_id(body["sender_id"])
         public_key.verify(signature, canonical_json(body))
     except (InvalidSignature, ValueError, TypeError) as exc:
         log_event(
@@ -384,8 +395,8 @@ def verify_envelope(
     if record_nonce:
         try:
             conn.execute(
-                "INSERT INTO used_nonces (sender_id, nonce, seen_at) VALUES (?, ?, ?)",
-                (sender_id, nonce, current_time),
+                "INSERT INTO used_nonces (namespace, sender_id, nonce, seen_at) VALUES (?, ?, ?, ?)",
+                (namespace, sender_id, nonce, current_time),
             )
             conn.commit()
         except sqlite3.IntegrityError as exc:
@@ -395,8 +406,87 @@ def verify_envelope(
                 action="message_rejected",
                 target=msg_type,
                 reason="replayed nonce",
-                details={"nonce": nonce},
+                details={"nonce": nonce, "namespace": namespace},
             )
             raise ReplayError(f"Replayed nonce '{nonce}' for sender '{sender_id}'.") from exc
 
     return body
+
+
+def create_session_challenge(
+    conn: sqlite3.Connection,
+    agent_id: str,
+    *,
+    ttl_seconds: float = 120.0,
+) -> dict[str, Any]:
+    """Create a random one-time challenge that an agent must sign to open a verified session."""
+    aid = normalize_id(agent_id)
+    row = conn.execute("SELECT status FROM agents WHERE agent_id = ?", (aid,)).fetchone()
+    if row is None:
+        raise UnknownAgentError(f"Unknown agent_id: {aid}")
+    if row["status"] != "active":
+        raise AgentStoppedError(f"Agent '{aid}' is stopped and cannot open a session.")
+
+    session_id = f"sess-{secrets.token_hex(8)}"
+    challenge = secrets.token_hex(32)
+    now = round(time.time(), 6)
+    expires_at = round(now + ttl_seconds, 6)
+    conn.execute(
+        """
+        INSERT INTO sessions (session_id, agent_id, challenge, verified, created_at, expires_at)
+        VALUES (?, ?, ?, 0, ?, ?)
+        """,
+        (session_id, aid, challenge, now, expires_at),
+    )
+    conn.commit()
+    return {"session_id": session_id, "agent_id": aid, "challenge": challenge, "expires_at": expires_at}
+
+
+def verify_session_response(
+    conn: sqlite3.Connection,
+    session_id: str,
+    response_envelope: dict[str, Any],
+) -> str:
+    """Verify the agent's signed response to a session challenge and mark the session verified."""
+    row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+    if row is None:
+        raise SecurityError(f"Unknown session_id: {session_id}")
+    if row["verified"]:
+        raise ReplayError(f"Session '{session_id}' challenge already used.")
+    if time.time() > float(row["expires_at"]):
+        raise StaleMessageError(f"Session '{session_id}' challenge expired.")
+
+    body = verify_envelope(conn, response_envelope, namespace="session")
+    expected_agent = row["agent_id"]
+    if body["sender_id"] != expected_agent:
+        raise InvalidSignatureError(
+            f"Session response sender '{body['sender_id']}' does not match '{expected_agent}'."
+        )
+    if body["msg_type"] != "session_auth":
+        raise InvalidSignatureError("Session response msg_type must be 'session_auth'.")
+    expected_payload = {"session_id": session_id, "challenge": row["challenge"]}
+    if body["payload"] != expected_payload:
+        raise InvalidSignatureError("Session response payload does not match issued challenge.")
+
+    conn.execute("UPDATE sessions SET verified = 1 WHERE session_id = ?", (session_id,))
+    conn.commit()
+    log_event(
+        conn,
+        actor=expected_agent,
+        action="session_verified",
+        target=session_id,
+        reason="agent completed Ed25519 challenge-response handshake",
+    )
+    return session_id
+
+
+def get_verified_session_agent(conn: sqlite3.Connection, session_id: str) -> str:
+    """Return the cryptographically verified agent_id for an active session, or raise SecurityError."""
+    row = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+    if row is None:
+        raise SecurityError(f"Unknown session_id: {session_id}")
+    if not row["verified"]:
+        raise SecurityError(f"Session '{session_id}' has not completed challenge-response auth.")
+    if time.time() > float(row["expires_at"]):
+        raise StaleMessageError(f"Session '{session_id}' has expired.")
+    return row["agent_id"]

@@ -100,7 +100,6 @@ def cmd_register(args: argparse.Namespace) -> int:
         permissions=permissions,
         public_key_b64=pub_b64,
         owner_auth=auth,
-        reputation=args.reputation,
     )
     if args.key_out:
         key_path = Path(args.key_out)
@@ -179,7 +178,6 @@ def seed_demo_team(conn):
             permissions=perms,
             public_key_b64=pub,
             owner_auth=auth,
-            reputation=STARTING_REPUTATION,
         )
         agent_keys[agent_id] = priv
     return agent_keys
@@ -329,14 +327,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_owners = sub.add_parser("owners", help="List enrolled owners.")
     p_owners.set_defaults(func=cmd_owners)
 
-    p_reg = sub.add_parser("register", help="Register a new agent with an owner-signed authorization.")
+    p_reg = sub.add_parser("register", help="Register a new agent with an owner-signed authorization (starts at 30.0).")
     p_reg.add_argument("--id", dest="agent_id", required=True)
     p_reg.add_argument("--owner", required=True)
     p_reg.add_argument("--owner-key", required=True, help="Path to the owner's private key (.key).")
     p_reg.add_argument("--role", required=True)
     p_reg.add_argument("--skills", default="")
     p_reg.add_argument("--permissions", default="")
-    p_reg.add_argument("--reputation", type=float, default=STARTING_REPUTATION)
     p_reg.add_argument("--key-out", default=None, help="Optional path to save agent private key (.key).")
     p_reg.set_defaults(func=cmd_register)
 

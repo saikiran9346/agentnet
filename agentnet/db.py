@@ -43,10 +43,21 @@ def init_db(conn: sqlite3.Connection) -> None:
         );
 
         CREATE TABLE IF NOT EXISTS used_nonces (
+            namespace   TEXT NOT NULL DEFAULT 'agent',
             sender_id   TEXT NOT NULL,
             nonce       TEXT NOT NULL,
             seen_at     REAL NOT NULL,
-            PRIMARY KEY (sender_id, nonce)
+            PRIMARY KEY (namespace, sender_id, nonce)
+        );
+
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id  TEXT PRIMARY KEY,
+            agent_id    TEXT NOT NULL,
+            challenge   TEXT NOT NULL,
+            verified    INTEGER NOT NULL DEFAULT 0,
+            created_at  REAL NOT NULL,
+            expires_at  REAL NOT NULL,
+            FOREIGN KEY (agent_id) REFERENCES agents(agent_id)
         );
 
         CREATE TABLE IF NOT EXISTS audit_log (
@@ -78,6 +89,8 @@ def init_db(conn: sqlite3.Connection) -> None:
             attempts           INTEGER NOT NULL DEFAULT 0,
             tester_valid       INTEGER NOT NULL DEFAULT 0,
             passed_hidden      INTEGER NOT NULL DEFAULT 0,
+            reputation_applied INTEGER NOT NULL DEFAULT 0,
+            hidden_seed        INTEGER,
             summary            TEXT NOT NULL DEFAULT '',
             created_at         REAL NOT NULL,
             completed_at       REAL,
@@ -107,6 +120,8 @@ def init_db(conn: sqlite3.Connection) -> None:
             owner_a      TEXT NOT NULL,
             owner_b      TEXT NOT NULL,
             credit_count INTEGER NOT NULL DEFAULT 0,
+            neg_count    INTEGER NOT NULL DEFAULT 0,
+            points_given REAL NOT NULL DEFAULT 0.0,
             PRIMARY KEY (owner_a, owner_b)
         );
         """

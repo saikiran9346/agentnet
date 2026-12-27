@@ -60,3 +60,25 @@ An honest record of what AI generated, what went wrong, and what I changed or re
 - **Issues / fixes:**
   - First render of `docs/proposal.pdf` spilled ~5 lines onto page 2; tightened page margins, font size, and table padding so it fits cleanly on 1 page.
 - **Changed / rejected by user:** *(none — reviewed `AI_LOG.md` for accuracy; no invented rejections added)*
+
+## v2 Security Hardening (TDD Pass, 27 Dec 2026)
+
+- **Generated:** `tests/test_security_fixes.py` (10 failing tests written FIRST, confirmed 10/10 red), then fixes across `agentnet/db.py`, `agentnet/crypto.py`, `agentnet/registry.py`, `agentnet/control.py`, `agentnet/sandbox.py`, `agentnet/teamwork.py`, `agentnet/reputation.py`, `agentnet/attacks.py`, `agentnet/cli.py`, and updated `tests/test_discovery_teamwork.py`, `tests/test_llm.py`, `tests/test_reputation_attacks.py`, `DESIGN.md`, `docs/proposal.pdf`, and `README.md`.
+- **Exploits closed (all verified with external probes):**
+  1. Double `apply_task_reputation()` prevented via `tasks.reputation_applied`.
+  2. Removed `reputation` parameter from `register_agent()` and `--reputation` from CLI `register` (fixed at `30.0`).
+  3. Case-insensitive owner and agent IDs (`normalize_id`); separate `used_nonces.namespace` for `owner`, `agent`, and `session`.
+  4. Negative reviews capped at `3` per owner pair.
+  5. Total positive reputation capped at `12.0` points per owner pair across tasks and reviews (4-task collusion probe dropped from `+30.0` to `+12.0`).
+  6. Strict Python type + value matching in `sandbox.py` (`True != 1`, `45.0 != 45`).
+  7. Tester suites require at least 4 distinct inputs including at least 1 `raises` error case.
+  8. Hidden tests default to fresh `secrets.randbits(32)` seed, saved on `tasks.hidden_seed` and logged in `audit_log`.
+  9. Replaced manual `authenticated_sender` with a real Ed25519 challenge-response `sessions` table.
+  10. `run_fake_reviews_attack()` runs all scenarios in a single database with zero copied scores (using `stop_agent`/`resume_agent` to rotate planners).
+  - Hardened `sandbox.py` with redirected agent stdout and a per-run output marker (blocks accidental prints and naive spoofs).
+- **Still succeeds (disclosed honestly):**
+  - Child `python -I` process still reads user-readable files (`tasks/parse_duration/spec.py`, 3,448 bytes).
+  - Frame-inspecting code (`inspect.currentframe().f_back`) still reads the per-run marker inside the same process and spoofs stdout (`1/1`).
+  - Low-reputation soft-lock: `coder-a` hit `6.0` (`< 10.0`) after 3 bad tasks with no recovery path.
+  - Cross-owner collusion across a 3rd enrolled owner (`oscar`) still adds another `+12.0` (`42.0 -> 54.0`).
+- **Changed / rejected by user:** Chose strict-judge options 1 and 2 with TDD-first failing tests, leaving options 3–6 out for now.

@@ -20,7 +20,7 @@ No `.env` or API key is required for tests, the demo, or any attack command. **M
 ## Run tests & full demo
 
 ```powershell
-# Run all 30 unit/integration tests (offline, mock HTTP for LLM tests)
+# Run all 40 unit/integration tests (offline, mock HTTP for LLM tests)
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Run full offline demo (teamwork, wrong-tester recovery, all 3 attacks, audit check)
@@ -102,5 +102,8 @@ LLM_MODEL=gemini-3.5-flash-lite
 
 ## Important notes & limits
 
-- Agent-written code runs in a separate `python -I` subprocess in an empty temp folder with a stripped environment and timeout; expected answers never leave the parent process. However, this is **not** a container/OS sandbox — malicious code could still read files accessible to the current user (like keys or the SQLite DB).
+- Every new agent always starts at `30.0` reputation (`--reputation` was removed from `register`). Owner and agent IDs are case-insensitive; owner, agent, and session nonces live in separate namespaces.
+- Reputation is applied at most once per task. Both positive credits (`3` count cap AND `12.0` total points cap) and negative reviews (`3` count cap) are capped per owner pair.
+- Agent-written code runs in a separate `python -I` subprocess in an empty temp folder with a stripped environment, timeout, strict type+value checking, redirected agent stdout, and a per-run output marker; expected answers never leave the parent process. However, this is **not** a container/OS sandbox: malicious code can still read user-readable files (keys/DB/spec) and inspect runner frames in the same process to read the output marker.
+- Agents that fall below `min_reputation` (`10.0`) cannot be discovered again to recover (soft-lock).
 - Do not commit API keys, `.env`, or private key files.

@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 from agentnet.audit import log_event
-from agentnet.crypto import verify_owner_authorization
+from agentnet.crypto import normalize_id, verify_owner_authorization
 
 STARTING_REPUTATION = 30.0
 VALID_STATUSES = ("active", "stopped")
@@ -38,8 +38,8 @@ def enroll_owner(
     owner_id: str,
     public_key_b64: str,
 ) -> dict[str, Any]:
-    """Operator-only action: enroll an owner's Ed25519 public key."""
-    owner_id = owner_id.strip()
+    """Operator-only action: enroll an owner's Ed25519 public key (case-insensitive ID)."""
+    owner_id = normalize_id(owner_id)
     public_key_b64 = public_key_b64.strip()
     if not owner_id or not public_key_b64:
         raise ValueError("owner_id and public_key_b64 are required.")
@@ -66,8 +66,8 @@ def enroll_owner(
 
 
 def get_owner(conn: sqlite3.Connection, owner_id: str) -> dict[str, Any] | None:
-    """Fetch one enrolled owner record, or None."""
-    row = conn.execute("SELECT * FROM owners WHERE owner_id = ?", (owner_id,)).fetchone()
+    """Fetch one enrolled owner record (case-insensitive), or None."""
+    row = conn.execute("SELECT * FROM owners WHERE owner_id = ?", (normalize_id(owner_id),)).fetchone()
     if row is None:
         return None
     return {
@@ -100,11 +100,13 @@ def register_agent(
     permissions: list[str] | tuple[str, ...] | set[str],
     public_key_b64: str,
     owner_auth: dict[str, Any],
-    reputation: float = STARTING_REPUTATION,
 ) -> dict[str, Any]:
-    """Register a new agent profile after verifying its owner's Ed25519 signature."""
-    agent_id = agent_id.strip()
-    owner = owner.strip()
+    """Register a new agent profile after verifying its owner's Ed25519 signature.
+
+    Every new agent always starts at STARTING_REPUTATION (30.0); callers cannot choose it.
+    """
+    agent_id = normalize_id(agent_id)
+    owner = normalize_id(owner)
     role = role.strip().lower()
     if not agent_id or not owner or not role or not public_key_b64.strip():
         raise ValueError("agent_id, owner, role, and public_key_b64 are required.")
@@ -139,7 +141,7 @@ def register_agent(
                 json.dumps(clean_skills),
                 json.dumps(clean_perms),
                 public_key_b64.strip(),
-                float(reputation),
+                float(STARTING_REPUTATION),
                 now,
             ),
         )
@@ -153,7 +155,11 @@ def register_agent(
         action="register_agent",
         target=agent_id,
         reason=f"registered {role} with verified owner signature from {owner}",
-        details={"skills": clean_skills, "permissions": clean_perms, "reputation": float(reputation)},
+        details={
+            "skills": clean_skills,
+            "permissions": clean_perms,
+            "reputation": float(STARTING_REPUTATION),
+        },
         timestamp=now,
     )
     agent = get_agent(conn, agent_id)
@@ -162,8 +168,8 @@ def register_agent(
 
 
 def get_agent(conn: sqlite3.Connection, agent_id: str) -> dict[str, Any] | None:
-    """Fetch one agent profile by id, or None if missing."""
-    row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (agent_id,)).fetchone()
+    """Fetch one agent profile by id (case-insensitive), or None if missing."""
+    row = conn.execute("SELECT * FROM agents WHERE agent_id = ?", (normalize_id(agent_id),)).fetchone()
     return _row_to_agent(row) if row else None
 
 

@@ -53,6 +53,8 @@ def test_live_mode_retries_rate_limit_and_handles_markdown_fences(monkeypatch):
     valid_tests = json.dumps(
         [
             {"input": "1h 30m", "expected": 5400},
+            {"input": "45s", "expected": 45},
+            {"input": "2H 5m", "expected": 7500},
             {"input": "1h 2h", "raises": "ValueError"},
         ]
     )
@@ -156,10 +158,16 @@ def test_timeout_retries_then_raises_clean_api_error(monkeypatch):
 
 
 def test_syntax_error_and_missing_function_from_llm_are_caught(monkeypatch):
+    valid_4 = json.dumps([
+        {"input": "1m", "expected": 60},
+        {"input": "2h", "expected": 7200},
+        {"input": "5s", "expected": 5},
+        {"input": "-1s", "raises": "ValueError"},
+    ])
     responses = iter(
         [
             _ok_reply("Spec text"),
-            _ok_reply('[{"input": "1m", "expected": 60}]'),
+            _ok_reply(valid_4),
             _ok_reply("def parse_duration(:\n    broken syntax"),
             _ok_reply("def wrong_name(x): return 1"),
         ]

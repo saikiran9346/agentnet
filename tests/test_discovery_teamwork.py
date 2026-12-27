@@ -52,8 +52,10 @@ def _setup_team(conn, *, include_pro_coder=True):
             permissions=perms,
             public_key_b64=pub,
             owner_auth=auth,
-            reputation=rep,
         )
+        if rep != STARTING_REPUTATION:
+            from agentnet.reputation import adjust_reputation
+            adjust_reputation(conn, agent_id, rep - STARTING_REPUTATION, reason="test fixture setup")
         keys[agent_id] = priv
 
     add("planner-1", "alice", "planner", ["planning", "specs"], ["read_task", "write_plan"])
