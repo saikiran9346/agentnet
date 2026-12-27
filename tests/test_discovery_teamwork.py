@@ -207,5 +207,15 @@ def test_planner_spec_is_passed_verbatim_to_tester_and_coder(conn):
 
     result = run_teamwork_task(conn, agent_keys=keys, llm=SpyLLM(mode="mock", scenario="normal"))
     assert result["passed_hidden"] is True
-    assert seen["tester_spec"] == marker_spec
-    assert seen["coder_specs"] == [marker_spec, marker_spec]
+    assert marker_spec in seen["tester_spec"]
+    assert "OFFICIAL TASK REQUIREMENTS" in seen["tester_spec"]
+    assert all(marker_spec in s and "OFFICIAL TASK REQUIREMENTS" in s for s in seen["coder_specs"])
+    assert len(seen["coder_specs"]) == 2
+
+    row = conn.execute(
+        "SELECT planner_spec, submitted_code, hidden_failures_json FROM tasks WHERE task_id = ?",
+        (result["task_id"],),
+    ).fetchone()
+    assert row["planner_spec"] == marker_spec
+    assert "def parse_duration" in row["submitted_code"]
+    assert row["hidden_failures_json"] == "[]"

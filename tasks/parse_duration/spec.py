@@ -14,10 +14,18 @@ FUNC_NAME = "parse_duration"
 SIGNATURE = "parse_duration(text: str) -> int"
 TASK_PROMPT = (
     "Implement `parse_duration(text: str) -> int` that converts duration strings "
-    "like '1h 30m 15s', '2H', or '45s' into total non-negative integer seconds. "
-    "Support units h (hours), m (minutes), s (seconds) in any order, case-insensitive, "
-    "with optional spaces. Reject empty strings, non-strings, negative values, "
-    "duplicate units (e.g. '1h 2h'), unknown units, or extra junk by raising ValueError."
+    "into total non-negative exact Python `int` seconds (not bool or float). "
+    "Requirements:\n"
+    "- Units: `h` (3600s), `m` (60s), `s` (1s), case-insensitive (`H`, `M`, `S` allowed).\n"
+    "- Order: units may appear in any order (e.g. `'30s 1m'` -> `90`).\n"
+    "- Values: any non-negative integer value is valid, including `0` (e.g. `'0s'` -> `0`) "
+    "and values >= 24h or >= 60m/60s (e.g. `'32H'` -> `115200`).\n"
+    "- Whitespace: leading/trailing spaces, zero or multiple spaces between tokens "
+    "(e.g. `'1h30m'`, `'  2H   5M  '`), AND optional spaces BETWEEN a number and its unit "
+    "(e.g. `'59 M'`, `'9H 54 s'`, `'31 m'`) are ALL VALID.\n"
+    "- Errors (raise `ValueError`): non-string input, empty or whitespace-only string (`''`, `'   '`), "
+    "negative values (`'-5s'`), duplicate units case-insensitively (`'1h 2h'`, `'1h 2H'`, `'2m 8m'`), "
+    "unknown units (`'5d'`, `'30x'`), or any extra non-whitespace junk (`'10m extra'`)."
 )
 
 _TOKEN_RE = re.compile(r"(\d+)\s*([hms])", re.IGNORECASE)

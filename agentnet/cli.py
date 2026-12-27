@@ -202,6 +202,13 @@ def cmd_run_teamwork(args: argparse.Namespace) -> int:
         for d in result["coder_decisions"]:
             mark = "ELIGIBLE" if d["eligible"] else "SKIPPED "
             print(f"  [{mark}] {d['agent_id']} (rep={d['reputation']:.1f}): {d['reason']}")
+    if result.get("hidden_eval") and not result["passed_hidden"]:
+        print("Hidden test failures:")
+        for fail in result["hidden_eval"]["failures"][:8]:
+            if "reason" in fail:
+                print(f"  - {fail['reason']}")
+            else:
+                print(f"  - input={fail['input']!r} expected={fail['expected']} actual={fail['actual']}")
     if rep_changes:
         print("Reputation changes:")
         for ch in rep_changes:

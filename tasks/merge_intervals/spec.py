@@ -14,9 +14,17 @@ SIGNATURE = "merge_intervals(intervals: list[list[int]]) -> list[list[int]]"
 TASK_PROMPT = (
     "Implement `merge_intervals(intervals: list[list[int]]) -> list[list[int]]` that merges "
     "overlapping or touching booking time slots `[start, end]` into sorted, non-overlapping "
-    "`[start, end]` lists. Example: `[[9, 10], [10, 12], [1, 3]]` -> `[[1, 3], [9, 12]]`. "
-    "Return `[]` for empty input `[]`. Reject non-list inputs, items that are not length-2 lists, "
-    "non-int endpoints (reject bool/float/str), or intervals where `start > end` by raising ValueError."
+    "`[start, end]` lists. Requirements:\n"
+    "- Empty input `[]` returns `[]`.\n"
+    "- Input order may be unsorted; output must be sorted ascending by start time.\n"
+    "- Overlapping slots (`[1, 4]` and `[3, 6]`), contained slots (`[1, 10]` and `[2, 5]`), "
+    "and touching slots (`[9, 10]` and `[10, 12]`) must be merged.\n"
+    "- Zero-length slots where `start == end` (e.g. `[4, 4]`, `[8, 8]`) are VALID; "
+    "negative, zero, and positive exact Python `int` endpoints are all allowed.\n"
+    "- Output must be a `list` of 2-element `list`s containing exact `int` values (not tuples, bools, or floats).\n"
+    "- Errors (raise `ValueError`): non-list input (e.g. `'not-a-list'`), any element that is not a "
+    "length-2 `list`, any endpoint that is not an exact Python `int` (reject `bool`, `float`, `str`), "
+    "or any interval where `start > end`."
 )
 
 

@@ -126,6 +126,9 @@ def _save_task(
     tester_valid: bool,
     passed_hidden: bool,
     hidden_seed: int | None,
+    planner_spec: str,
+    submitted_code: str,
+    hidden_failures: list[dict[str, Any]],
     summary: str,
     created_at: float,
 ) -> None:
@@ -134,8 +137,9 @@ def _save_task(
         """
         INSERT INTO tasks
             (task_id, name, planner_id, coder_id, tester_id, rejected_tester_id,
-             status, attempts, tester_valid, passed_hidden, hidden_seed, summary, created_at, completed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             status, attempts, tester_valid, passed_hidden, hidden_seed,
+             planner_spec, submitted_code, hidden_failures_json, summary, created_at, completed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             task_id,
@@ -149,6 +153,9 @@ def _save_task(
             int(tester_valid),
             int(passed_hidden),
             hidden_seed,
+            planner_spec,
+            submitted_code,
+            json.dumps(hidden_failures),
             summary,
             created_at,
             now,
@@ -378,6 +385,8 @@ def run_teamwork_task(
     rejected_testers: list[dict[str, Any]] = []
     attempts = 0
     tester_valid = False
+    planner_spec_saved = ""
+    submitted_code_saved = ""
 
     def emit(msg: str) -> None:
         transcript.append(msg)
@@ -413,6 +422,9 @@ def run_teamwork_task(
                 tester_valid=tester_valid,
                 passed_hidden=False,
                 hidden_seed=used_seed,
+                planner_spec=planner_spec_saved,
+                submitted_code=submitted_code_saved,
+                hidden_failures=[],
                 summary=f"{status_name}: {reason}",
                 created_at=created_at,
             )
@@ -449,6 +461,8 @@ def run_teamwork_task(
             "tester_ref_check": None,
             "hidden_eval": None,
             "hidden_seed": used_seed,
+            "planner_spec": planner_spec_saved,
+            "submitted_code": submitted_code_saved,
             "passed_hidden": False,
             "transcript": transcript,
         }
@@ -469,17 +483,23 @@ def run_teamwork_task(
         )
         pause("after_discovery")
 
-        # 2. Planner writes spec (signed & verified)
+        # 2. Planner writes spec (signed & verified).
+        # Always combine official TaskSpec requirements with planner output so
+        # the planner can enrich the spec without silently dropping any rule.
         check_stop("planner")
-        spec_text = _run_planner_stage(
+        planner_spec_saved = _run_planner_stage(
             conn, task, planner, agent_keys, llm, task_id=task_id, stop_fn=stop_fn, emit=emit
+        )
+        combined_spec = (
+            f"OFFICIAL TASK REQUIREMENTS (must all be satisfied; cannot be dropped):\n{task.prompt}\n\n"
+            f"PLANNER SPECIFICATION:\n{planner_spec_saved}"
         )
         pause("after_planner")
 
         # 3. Tester writes suite validated against reference (backup tester if caught wrong)
         check_stop("tester")
         tester, tester_valid, tester_cases, rejected_testers, ref_check = _run_tester_stage(
-            conn, task, spec_text, tester, tester_decisions, agent_keys, llm,
+            conn, task, combined_spec, tester, tester_decisions, agent_keys, llm,
             min_reputation=min_reputation, task_id=task_id, active_ids=active_ids,
             stop_fn=stop_fn, emit=emit,
         )
@@ -488,10 +508,11 @@ def run_teamwork_task(
         # 4 & 5. Coder writes attempt 1 (+ 1 retry if valid tester catches failure)
         check_stop("coder_attempt_1")
         code, attempts, retried, tester_eval = _run_coder_with_retry(
-            conn, task, spec_text, coder, tester_valid, tester_cases, agent_keys, llm,
+            conn, task, combined_spec, coder, tester_valid, tester_cases, agent_keys, llm,
             task_id=task_id, coder_code_override=coder_code_override,
             stop_fn=stop_fn, pause=pause, emit=emit,
         )
+        submitted_code_saved = code
         pause("before_hidden_tests")
 
         # 6. System-owned hidden tests decide final outcome
@@ -526,6 +547,9 @@ def run_teamwork_task(
         tester_valid=tester_valid,
         passed_hidden=passed_hidden,
         hidden_seed=used_seed,
+        planner_spec=planner_spec_saved,
+        submitted_code=submitted_code_saved,
+        hidden_failures=hidden_eval["failures"],
         summary=summary,
         created_at=created_at,
     )
@@ -564,6 +588,8 @@ def run_teamwork_task(
         "tester_ref_check": ref_check,
         "hidden_eval": hidden_eval,
         "hidden_seed": used_seed,
+        "planner_spec": planner_spec_saved,
+        "submitted_code": submitted_code_saved,
         "passed_hidden": passed_hidden,
         "transcript": transcript,
     }

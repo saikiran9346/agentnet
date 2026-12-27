@@ -100,3 +100,19 @@ An honest record of what AI generated, what went wrong, and what I changed or re
   - Live `parse_duration` (`gemini-3.5-flash-lite`): **`FAILED`** (`8/8` valid tester cases passed on attempt 1, but `14/20` hidden tests passed, seed `1896634438` → `coder-a 30.0 -> 18.0`, `planner-1 30.0 -> 29.0`, `tester-1 30.0 -> 33.0`). Reported honestly rather than hidden or re-rolled.
   - Live `merge_intervals` (`gemini-3.5-flash-lite`): **`COMPLETED`** (`8/8` valid tester cases, `20/20` hidden tests, seed `2065179795` → `coder-a 30.0 -> 40.0`, `planner-1 30.0 -> 34.0`, `tester-1 30.0 -> 35.0`).
 - **Changed / rejected by user:** Re-rendered `docs/proposal.pdf` and tagged `v3-submittable` first (`c4b1e74`); no tag on `merge_intervals` commit until user checks.
+
+## Live `parse_duration` Failure Diagnosis & Fix (27 Dec 2026)
+
+- **Diagnosis of `task-c0594f4d` (`seed=1896634438`, `14/20`):**
+  - Original generated code was **not saved** (temp DB deleted and `tasks` had no `submitted_code` column).
+  - Reproducing all 20 hidden cases showed the **6** random valid cases (`'59 M'`, `'38 m  32H  51s'`, `'47 M 10S'`, `'9H 54 s'`, `'31 m'`, `'38 M'`) all had spaces *between* digit and unit, whereas the old prompt only said `"with optional spaces"` with examples like `'1h 30m 15s'`. Prompt audit also found `merge_intervals` didn't explicitly state zero-length `start == end` slots are valid.
+- **Fixes (no weakened tests, no reference code in prompts):**
+  - Added `planner_spec`, `submitted_code`, and `hidden_failures_json` columns to `tasks` in `agentnet/db.py` and printed up to 8 failing hidden cases in `agentnet/cli.py`.
+  - Updated `agentnet/teamwork.py` to prepend `OFFICIAL TASK REQUIREMENTS` (`task.prompt`) before `PLANNER SPECIFICATION` so the planner cannot drop rules before reaching the coder and tester.
+  - Tightened both `tasks/parse_duration/spec.py` and `tasks/merge_intervals/spec.py` prompts to cover every edge case tested by hidden checks.
+  - Updated `tests/test_discovery_teamwork.py` to verify both official requirements and planner spec reach tester/coder, and that `planner_spec` + `submitted_code` + `hidden_failures_json` are stored in SQLite.
+- **Verification:** `44/44` pytest passing. Ran `parse_duration` **live 3 times** (`gemini-3.5-flash-lite`) with no re-rolls:
+  - Run 1 (`task-7e786b63`, seed `3164255799`): `9/9` tester, `20/20` hidden -> `COMPLETED`.
+  - Run 2 (`task-777f1fa9`, seed `404160434`): `8/8` tester, `20/20` hidden -> `COMPLETED`.
+  - Run 3 (`task-8cfc55ea`, seed `10530500`): `8/8` tester, `20/20` hidden -> `COMPLETED`.
+- **Changed / rejected by user:** Updated docs + `docs/proposal.pdf` (1 page); no new tag yet until user checks.
