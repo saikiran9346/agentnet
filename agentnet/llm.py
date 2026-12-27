@@ -120,9 +120,11 @@ class LLMClient:
             return _MOCK_CODE_ATTEMPT_1
         return _MOCK_CODE_ATTEMPT_2
 
-    def write_tests(self, spec: str) -> list[dict[str, Any]]:
+    def write_tests(self, spec: str, *, tester_id: str = "", attempt: int = 1) -> list[dict[str, Any]]:
         if self.mode != "mock":
             raise NotImplementedError("Live Gemini LLM mode will be enabled in Phase 5.")
-        if self.scenario == "wrong_tester":
+        # In wrong_tester scenario, only the first tester produces broken tests so
+        # the fallback tester-2 can prove the task recovers cleanly.
+        if self.scenario == "wrong_tester" and attempt == 1:
             return list(_MOCK_WRONG_TESTS)
         return list(_MOCK_VALID_TESTS)

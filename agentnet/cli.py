@@ -5,6 +5,11 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from agentnet.attacks import (
+    run_bad_work_attack,
+    run_fake_reviews_attack,
+    run_impersonation_attack,
+)
 from agentnet.audit import latest_hash, verify_chain
 from agentnet.crypto import (
     generate_keypair,
@@ -15,6 +20,7 @@ from agentnet.crypto import (
 from agentnet.db import DEFAULT_DB_PATH, connect, init_db
 from agentnet.llm import LLMClient
 from agentnet.registry import STARTING_REPUTATION, enroll_owner, list_agents, list_owners, register_agent
+from agentnet.reputation import apply_task_reputation
 from agentnet.teamwork import run_teamwork_task
 
 
@@ -130,21 +136,22 @@ def cmd_verify_log(args: argparse.Namespace) -> int:
 
 
 def seed_demo_team(conn):
-    """Enroll owners and register a team with two coders (so discovery makes a real choice)."""
+    """Enroll owners and register two coders and two testers, ALL starting at 30.0."""
     agent_keys = {}
     owners = {}
-    for owner_id in ("alice", "bob", "carol", "dave"):
+    for owner_id in ("alice", "bob", "carol", "dave", "frank"):
         priv, pub = generate_keypair()
         enroll_owner(conn, owner_id=owner_id, public_key_b64=pub)
         owners[owner_id] = priv
 
     specs = [
-        ("planner-1", "alice", "planner", ["planning", "specs"], ["read_task", "write_plan"], 30.0),
-        ("coder-novice", "bob", "coder", ["python", "parsing"], ["read_task", "submit_code"], 30.0),
-        ("coder-pro", "carol", "coder", ["python", "parsing"], ["read_task", "submit_code"], 45.0),
-        ("tester-1", "dave", "tester", ["testing", "python"], ["read_task", "submit_tests"], 30.0),
+        ("planner-1", "alice", "planner", ["planning", "specs"], ["read_task", "write_plan"]),
+        ("coder-a", "bob", "coder", ["python", "parsing"], ["read_task", "submit_code"]),
+        ("coder-b", "carol", "coder", ["python", "parsing"], ["read_task", "submit_code"]),
+        ("tester-1", "dave", "tester", ["testing", "python"], ["read_task", "submit_tests"]),
+        ("tester-2", "frank", "tester", ["testing", "python"], ["read_task", "submit_tests"]),
     ]
-    for agent_id, owner, role, skills, perms, rep in specs:
+    for agent_id, owner, role, skills, perms in specs:
         priv, pub = generate_keypair()
         auth = sign_owner_authorization(
             owners[owner],
@@ -164,7 +171,7 @@ def seed_demo_team(conn):
             permissions=perms,
             public_key_b64=pub,
             owner_auth=auth,
-            reputation=rep,
+            reputation=STARTING_REPUTATION,
         )
         agent_keys[agent_id] = priv
     return agent_keys
@@ -179,6 +186,7 @@ def cmd_run_teamwork(args: argparse.Namespace) -> int:
         agent_keys=agent_keys,
         llm=LLMClient(mode=args.mode, scenario=args.scenario),
     )
+    rep_changes = apply_task_reputation(conn, result)
     print(f"Task {result['task_id']} finished with status={result['status'].upper()}")
     for line in result["transcript"]:
         print(f"  - {line}")
@@ -186,8 +194,47 @@ def cmd_run_teamwork(args: argparse.Namespace) -> int:
     for d in result["coder_decisions"]:
         mark = "ELIGIBLE" if d["eligible"] else "SKIPPED "
         print(f"  [{mark}] {d['agent_id']} (rep={d['reputation']:.1f}): {d['reason']}")
+    print("Reputation changes:")
+    for ch in rep_changes:
+        print(f"  {ch['agent_id']:<12} {ch['before']:5.1f} -> {ch['after']:5.1f} ({ch['delta']:+.1f})  {ch['reason']}")
     _print_tip(conn)
     return 0 if result["passed_hidden"] or args.scenario == "bad_coder" else 1
+
+
+def cmd_attack(args: argparse.Namespace) -> int:
+    conn = connect(args.db)
+    init_db(conn)
+    if args.name == "impersonation":
+        res = run_impersonation_attack(conn)
+        print("=== ATTACK: IMPERSONATION ===")
+        for s in res["steps"]:
+            print(f"[{s['case']}]")
+            print(f"  Tried:    {s['tried']}")
+            print(f"  Response: {s['response']}")
+            print(f"  Victim:   coder-a {s['victim_rep']} | Attacker: mallory {s['attacker_rep']}")
+        print(f"Got through: {res['got_through']}")
+    elif args.name == "fake-reviews":
+        res = run_fake_reviews_attack(conn)
+        print("=== ATTACK: FAKE REVIEWS & COLLUSION ===")
+        for s in res["steps"]:
+            print(f"[{s['case']}]")
+            print(f"  Tried:    {s['tried']}")
+            print(f"  Response: {s['response']}")
+            print(f"  Score:    {s['target_rep']}")
+        print(f"Got through: {res['got_through']}")
+    else:
+        res = run_bad_work_attack(conn)
+        print("=== ATTACK: BAD WORK ===")
+        print(f"  Tried:    {res['tried']}")
+        print(f"  Response: {res['response']}")
+        print(f"  coder-a:  {res['coder_a_before']:.1f} -> {res['coder_a_after']:.1f}")
+        print(f"  coder-b:  {res['coder_b_before']:.1f} -> {res['coder_b_after']:.1f}")
+        print(f"  planner-1:{res['planner_before']:.1f} -> {res['planner_after']:.1f}")
+        print(f"  tester-1: {res['tester_before']:.1f} -> {res['tester_after']:.1f}")
+        print(f"  Next discovery picked: {res['next_coder']}")
+        print(f"Got through: {res['got_through']}")
+    _print_tip(conn)
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -230,6 +277,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_team.add_argument("--mode", default="mock", choices=["mock", "live"])
     p_team.add_argument("--scenario", default="normal", choices=["normal", "wrong_tester", "bad_coder"])
     p_team.set_defaults(func=cmd_run_teamwork)
+
+    p_attack = sub.add_parser("attack", help="Run one of the three attack scenarios.")
+    p_attack.add_argument("name", choices=["impersonation", "fake-reviews", "bad-work"])
+    p_attack.set_defaults(func=cmd_attack)
 
     return parser
 

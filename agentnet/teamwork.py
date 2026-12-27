@@ -11,7 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from agentnet.audit import log_event
 from agentnet.crypto import sign_envelope, verify_envelope
-from agentnet.discovery import DEFAULT_MIN_REPUTATION, discover_agent
+from agentnet.discovery import DEFAULT_MIN_REPUTATION, NoEligibleAgentError, discover_agent
 from agentnet.llm import LLMClient
 from agentnet.sandbox import evaluate_cases
 from tasks.parse_duration.spec import (
@@ -105,6 +105,7 @@ def _save_task(
     planner_id: str,
     coder_id: str,
     tester_id: str,
+    rejected_tester_id: str | None,
     status: str,
     attempts: int,
     tester_valid: bool,
@@ -116,9 +117,9 @@ def _save_task(
     conn.execute(
         """
         INSERT INTO tasks
-            (task_id, name, planner_id, coder_id, tester_id, status, attempts,
-             tester_valid, passed_hidden, summary, created_at, completed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (task_id, name, planner_id, coder_id, tester_id, rejected_tester_id,
+             status, attempts, tester_valid, passed_hidden, summary, created_at, completed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             task_id,
@@ -126,6 +127,7 @@ def _save_task(
             planner_id,
             coder_id,
             tester_id,
+            rejected_tester_id,
             status,
             attempts,
             int(tester_valid),
@@ -212,32 +214,67 @@ def run_teamwork_task(
     )
     transcript.append(f"Planner {planner['agent_id']} submitted signed spec.")
 
-    # 3. Tester writes test cases (signed) and system validates against reference solution
+    # 3. Tester writes test cases (signed) and system validates against reference solution.
+    # If the first tester is caught wrong, record it, discover a second tester, and continue.
     check_stop("tester")
-    proposed_tests = llm.write_tests(plan_body["payload"]["spec"])
-    test_env = sign_envelope(
-        agent_keys[tester["agent_id"]],
-        tester["agent_id"],
-        "test_suite",
-        {"task_id": task_id, "cases": proposed_tests},
-    )
-    test_body = verify_envelope(conn, test_env)
-    tester_cases = test_body["payload"]["cases"]
+    rejected_testers: list[dict[str, Any]] = []
+    tester_cases: list[dict[str, Any]] = []
+    tester_valid = False
+    ref_check: dict[str, Any] = {"passed": False, "passed_count": 0, "total": 0, "failures": []}
+    excluded_testers: set[str] = set()
+    max_tester_attempts = 2
 
-    ref_check = _validate_tester_cases(tester_cases)
-    tester_valid = ref_check["passed"]
-    if tester_valid:
-        log_event(
-            conn,
-            actor=tester["agent_id"],
-            action="tests_validated",
-            target=task_id,
-            reason=f"all {ref_check['total']} tester cases matched reference solution",
+    for tester_attempt in range(1, max_tester_attempts + 1):
+        if tester_attempt > 1:
+            try:
+                tester, more_decisions = discover_agent(
+                    conn,
+                    role="tester",
+                    required_skill="testing",
+                    required_permission="submit_tests",
+                    min_reputation=min_reputation,
+                    exclude_ids=excluded_testers,
+                    task_id=task_id,
+                )
+                tester_decisions.extend(more_decisions)
+                transcript.append(
+                    f"Discovered backup tester={tester['agent_id']} (rep={tester['reputation']:.1f})."
+                )
+            except NoEligibleAgentError:
+                transcript.append("No backup tester available; proceeding with hidden tests only.")
+                break
+
+        proposed_tests = llm.write_tests(
+            plan_body["payload"]["spec"],
+            tester_id=tester["agent_id"],
+            attempt=tester_attempt,
         )
-        transcript.append(
-            f"Tester {tester['agent_id']} tests VALID ({ref_check['passed_count']}/{ref_check['total']} matched reference)."
+        test_env = sign_envelope(
+            agent_keys[tester["agent_id"]],
+            tester["agent_id"],
+            "test_suite",
+            {"task_id": task_id, "cases": proposed_tests},
         )
-    else:
+        test_body = verify_envelope(conn, test_env)
+        tester_cases = test_body["payload"]["cases"]
+
+        ref_check = _validate_tester_cases(tester_cases)
+        if ref_check["passed"]:
+            tester_valid = True
+            log_event(
+                conn,
+                actor=tester["agent_id"],
+                action="tests_validated",
+                target=task_id,
+                reason=f"all {ref_check['total']} tester cases matched reference solution",
+            )
+            transcript.append(
+                f"Tester {tester['agent_id']} tests VALID ({ref_check['passed_count']}/{ref_check['total']} matched reference)."
+            )
+            break
+
+        rejected_testers.append(tester)
+        excluded_testers.add(tester["agent_id"])
         log_event(
             conn,
             actor=tester["agent_id"],
@@ -247,7 +284,7 @@ def run_teamwork_task(
             details={"failures": ref_check["failures"]},
         )
         transcript.append(
-            f"Tester {tester['agent_id']} CAUGHT WRONG ({ref_check['passed_count']}/{ref_check['total']} matched reference). Skipping tester feedback."
+            f"Tester {tester['agent_id']} CAUGHT WRONG ({ref_check['passed_count']}/{ref_check['total']} matched reference). Recording and switching tester."
         )
 
     # 4. Coder writes attempt 1 (signed)
@@ -347,6 +384,7 @@ def run_teamwork_task(
         planner_id=planner["agent_id"],
         coder_id=coder["agent_id"],
         tester_id=tester["agent_id"],
+        rejected_tester_id=rejected_testers[0]["agent_id"] if rejected_testers else None,
         status=status,
         attempts=attempts,
         tester_valid=tester_valid,
@@ -381,6 +419,7 @@ def run_teamwork_task(
         "attempts": attempts,
         "retried": retried,
         "tester_valid": tester_valid,
+        "rejected_testers": rejected_testers,
         "tester_eval": tester_eval,
         "tester_ref_check": ref_check,
         "hidden_eval": hidden_eval,

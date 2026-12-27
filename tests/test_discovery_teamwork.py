@@ -27,7 +27,7 @@ def conn():
 def _setup_team(conn, *, include_pro_coder=True):
     keys = {}
     owners = {}
-    for owner_id in ("alice", "bob", "carol", "dave", "eve"):
+    for owner_id in ("alice", "bob", "carol", "dave", "eve", "frank"):
         priv, pub = generate_keypair()
         enroll_owner(conn, owner_id=owner_id, public_key_b64=pub)
         owners[owner_id] = priv
@@ -62,6 +62,7 @@ def _setup_team(conn, *, include_pro_coder=True):
         add("coder-pro", "carol", "coder", ["python", "parsing"], ["read_task", "submit_code"], rep=45.0)
     add("coder-noperms", "eve", "coder", ["python"], ["read_task"], rep=90.0)
     add("tester-1", "dave", "tester", ["testing", "python"], ["read_task", "submit_tests"])
+    add("tester-2", "frank", "tester", ["testing", "python"], ["read_task", "submit_tests"])
     return keys
 
 
@@ -164,21 +165,45 @@ def test_teamwork_retries_coder_once_after_tester_feedback_and_passes(conn):
     assert row["passed_hidden"] == 1
 
 
-def test_wrong_tester_is_caught_by_reference_solution(conn):
+def test_wrong_tester_switches_to_second_tester_and_completes(conn):
     keys = _setup_team(conn)
     result = run_teamwork_task(
         conn,
         agent_keys=keys,
         llm=LLMClient(mode="mock", scenario="wrong_tester"),
     )
-    assert result["tester_valid"] is False
-    assert result["tester_ref_check"]["passed"] is False
-    assert result["retried"] is False
-    assert result["attempts"] == 1
-    assert result["passed_hidden"] is False  # Mock attempt 1 still misses duplicate units.
+    assert [t["agent_id"] for t in result["rejected_testers"]] == ["tester-1"]
+    assert result["tester"]["agent_id"] == "tester-2"
+    assert result["tester_valid"] is True
+    assert result["retried"] is True
+    assert result["passed_hidden"] is True
+    assert result["status"] == "completed"
 
     rejected = conn.execute(
         "SELECT action, actor FROM audit_log WHERE action = 'tests_rejected'"
     ).fetchone()
     assert rejected is not None
     assert rejected["actor"] == "tester-1"
+
+
+def test_planner_spec_is_passed_verbatim_to_tester_and_coder(conn):
+    keys = _setup_team(conn)
+    seen = {"tester_spec": None, "coder_specs": []}
+    marker_spec = "UNIQUE_PLANNER_SPEC_MARKER_42"
+
+    class SpyLLM(LLMClient):
+        def plan_task(self, task_prompt: str) -> str:
+            return marker_spec
+
+        def write_tests(self, spec: str, *, tester_id: str = "", attempt: int = 1):
+            seen["tester_spec"] = spec
+            return super().write_tests(spec, tester_id=tester_id, attempt=attempt)
+
+        def write_code(self, spec: str, *, attempt: int = 1, feedback: str = "") -> str:
+            seen["coder_specs"].append(spec)
+            return super().write_code(spec, attempt=attempt, feedback=feedback)
+
+    result = run_teamwork_task(conn, agent_keys=keys, llm=SpyLLM(mode="mock", scenario="normal"))
+    assert result["passed_hidden"] is True
+    assert seen["tester_spec"] == marker_spec
+    assert seen["coder_specs"] == [marker_spec, marker_spec]

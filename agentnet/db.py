@@ -65,21 +65,46 @@ def init_db(conn: sqlite3.Connection) -> None:
         );
 
         CREATE TABLE IF NOT EXISTS tasks (
-            task_id        TEXT PRIMARY KEY,
-            name           TEXT NOT NULL,
-            planner_id     TEXT NOT NULL,
-            coder_id       TEXT NOT NULL,
-            tester_id      TEXT NOT NULL,
-            status         TEXT NOT NULL,
-            attempts       INTEGER NOT NULL DEFAULT 0,
-            tester_valid   INTEGER NOT NULL DEFAULT 0,
-            passed_hidden  INTEGER NOT NULL DEFAULT 0,
-            summary        TEXT NOT NULL DEFAULT '',
-            created_at     REAL NOT NULL,
-            completed_at   REAL,
+            task_id            TEXT PRIMARY KEY,
+            name               TEXT NOT NULL,
+            planner_id         TEXT NOT NULL,
+            coder_id           TEXT NOT NULL,
+            tester_id          TEXT NOT NULL,
+            rejected_tester_id TEXT,
+            status             TEXT NOT NULL,
+            attempts           INTEGER NOT NULL DEFAULT 0,
+            tester_valid       INTEGER NOT NULL DEFAULT 0,
+            passed_hidden      INTEGER NOT NULL DEFAULT 0,
+            summary            TEXT NOT NULL DEFAULT '',
+            created_at         REAL NOT NULL,
+            completed_at       REAL,
             FOREIGN KEY (planner_id) REFERENCES agents(agent_id),
             FOREIGN KEY (coder_id)   REFERENCES agents(agent_id),
             FOREIGN KEY (tester_id)  REFERENCES agents(agent_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS reviews (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id     TEXT NOT NULL,
+            reviewer_id TEXT NOT NULL,
+            reviewee_id TEXT NOT NULL,
+            rating      INTEGER NOT NULL,
+            comment     TEXT NOT NULL DEFAULT '',
+            applied     INTEGER NOT NULL,
+            delta       REAL NOT NULL,
+            reason      TEXT NOT NULL,
+            created_at  REAL NOT NULL,
+            UNIQUE (task_id, reviewer_id, reviewee_id),
+            FOREIGN KEY (task_id)     REFERENCES tasks(task_id),
+            FOREIGN KEY (reviewer_id) REFERENCES agents(agent_id),
+            FOREIGN KEY (reviewee_id) REFERENCES agents(agent_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS owner_pair_credits (
+            owner_a      TEXT NOT NULL,
+            owner_b      TEXT NOT NULL,
+            credit_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (owner_a, owner_b)
         );
         """
     )
