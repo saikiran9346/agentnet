@@ -45,3 +45,11 @@ An honest record of what AI generated, what went wrong, and what I changed or re
   - First run of `test_mid_subprocess_stop_kills_running_child_process` failed because the SQLite connection created on the main thread was passed into the background thread; fixed by opening the second connection inside the worker thread.
   - First run of `test_readable_log_filters_by_task_and_agent` failed on an incomplete test assertion that forgot `task_finished` events list participants in `details["coder"]` rather than the plain-text line; fixed the assertion.
 - **Changed / rejected by user:** Noted 3 extra limitations for Phase 6 `DESIGN.md`: operator owner-enrolment is trusted, a stolen private key lets someone pass as that agent, and cross-owner collusion is slowed rather than prevented.
+
+## Phase 5: Live Gemini LLM Mode (27 Dec 2026)
+
+- **Generated:** Updated `agentnet/llm.py` (Gemini OpenAI-compatible HTTP endpoint, default `mock`, markdown fence stripping, JSON extraction, retries on timeouts/429/5xx, secret scrubbing, daemon-thread polling so human stop interrupts waiting LLM calls), `agentnet/teamwork.py` (`LLMAPIError` handling as `api_error`), `agentnet/reputation.py` (no reputation change on `api_error`), `agentnet/cli.py` (`--llm mock|live`, default `mock`), and `tests/test_llm.py`.
+- **Issues / fixes:**
+  - `test_planner_spec_is_passed_verbatim_to_tester_and_coder` broke after adding `should_stop` keyword arg to `LLMClient` methods; updated `SpyLLM` to accept `**kwargs`.
+  - First real live run with `gemini-2.5-flash` returned HTTP 404 saying the model is deprecated for new users and recommending `gemini-3.5-flash-lite`. The failure was caught cleanly as `API_ERROR` with no key leaked and no reputation changes. Updated `DEFAULT_GEMINI_MODEL` in `agentnet/llm.py` to `gemini-3.5-flash-lite` and re-ran live (`7/7` valid tester tests, `20/20` hidden tests passed, `COMPLETED`).
+- **Changed / rejected by user:** Mock remains the default; live mode only runs with explicit `--llm live`. `.env` was never read, printed, or logged.

@@ -118,13 +118,18 @@ def apply_task_reputation(conn: sqlite3.Connection, task_result: dict[str, Any])
     Positive credits between any owner pair count toward MAX_CREDITS_PER_OWNER_PAIR
     (shared with review credits).
     """
-    if task_result.get("status") == "stopped" or task_result.get("interrupted"):
+    if task_result.get("status") in ("stopped", "api_error") or task_result.get("interrupted"):
+        reason = (
+            "task halted by LLM API failure (not agent's fault); no reputation gained or lost"
+            if task_result.get("status") == "api_error"
+            else "task was interrupted by human stop; no reputation gained or lost"
+        )
         log_event(
             conn,
             actor="reputation",
             action="reputation_skipped",
             target=task_result.get("task_id", ""),
-            reason="task was interrupted by human stop; no reputation gained or lost",
+            reason=reason,
         )
         return []
 

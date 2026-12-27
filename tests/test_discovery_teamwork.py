@@ -192,14 +192,14 @@ def test_planner_spec_is_passed_verbatim_to_tester_and_coder(conn):
     marker_spec = "UNIQUE_PLANNER_SPEC_MARKER_42"
 
     class SpyLLM(LLMClient):
-        def plan_task(self, task_prompt: str) -> str:
+        def plan_task(self, task_prompt: str, **kwargs) -> str:
             return marker_spec
 
-        def write_tests(self, spec: str, *, tester_id: str = "", attempt: int = 1):
+        def write_tests(self, spec: str, *, tester_id: str = "", attempt: int = 1, **kwargs):
             seen["tester_spec"] = spec
             return super().write_tests(spec, tester_id=tester_id, attempt=attempt)
 
-        def write_code(self, spec: str, *, attempt: int = 1, feedback: str = "") -> str:
+        def write_code(self, spec: str, *, attempt: int = 1, feedback: str = "", **kwargs) -> str:
             seen["coder_specs"].append(spec)
             return super().write_code(spec, attempt=attempt, feedback=feedback)
 

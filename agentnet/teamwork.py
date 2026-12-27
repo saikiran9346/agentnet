@@ -13,7 +13,7 @@ from agentnet.audit import log_event
 from agentnet.control import make_stop_checker
 from agentnet.crypto import AgentStoppedError, sign_envelope, verify_envelope
 from agentnet.discovery import DEFAULT_MIN_REPUTATION, NoEligibleAgentError, discover_agent
-from agentnet.llm import LLMClient
+from agentnet.llm import LLMAPIError, LLMClient
 from agentnet.sandbox import evaluate_cases
 from tasks.parse_duration.spec import (
     FUNC_NAME,
@@ -194,7 +194,7 @@ def run_teamwork_task(
             time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
         check_stop(stage)
 
-    def _finish_stopped(reason: str) -> dict[str, Any]:
+    def _finish_halted(status_name: str, action_name: str, actor_name: str, reason: str) -> dict[str, Any]:
         if planner is not None and coder is not None and tester is not None:
             _save_task(
                 conn,
@@ -203,17 +203,17 @@ def run_teamwork_task(
                 coder_id=coder["agent_id"],
                 tester_id=tester["agent_id"],
                 rejected_tester_id=rejected_testers[0]["agent_id"] if rejected_testers else None,
-                status="stopped",
+                status=status_name,
                 attempts=attempts,
                 tester_valid=tester_valid,
                 passed_hidden=False,
-                summary=f"interrupted by human stop: {reason}",
+                summary=f"{status_name}: {reason}",
                 created_at=created_at,
             )
         log_event(
             conn,
-            actor="human",
-            action="task_stopped",
+            actor=actor_name,
+            action=action_name,
             target=task_id,
             reason=reason,
             details={
@@ -223,10 +223,10 @@ def run_teamwork_task(
                 "tester": tester["agent_id"] if tester else None,
             },
         )
-        emit(f"Task {task_id} STOPPED: {reason}")
+        emit(f"Task {task_id} {status_name.upper()}: {reason}")
         return {
             "task_id": task_id,
-            "status": "stopped",
+            "status": status_name,
             "interrupted": True,
             "stop_reason": reason,
             "planner": planner,
@@ -285,7 +285,7 @@ def run_teamwork_task(
 
         # 2. Planner writes spec (signed)
         check_stop("planner")
-        spec_text = llm.plan_task(TASK_PROMPT)
+        spec_text = llm.plan_task(TASK_PROMPT, should_stop=stop_fn)
         plan_env = sign_envelope(
             agent_keys[planner["agent_id"]],
             planner["agent_id"],
@@ -336,6 +336,7 @@ def run_teamwork_task(
                 plan_body["payload"]["spec"],
                 tester_id=tester["agent_id"],
                 attempt=tester_attempt,
+                should_stop=stop_fn,
             )
             test_env = sign_envelope(
                 agent_keys[tester["agent_id"]],
@@ -381,7 +382,7 @@ def run_teamwork_task(
         code = (
             coder_code_override
             if coder_code_override is not None
-            else llm.write_code(plan_body["payload"]["spec"], attempt=1)
+            else llm.write_code(plan_body["payload"]["spec"], attempt=1, should_stop=stop_fn)
         )
         attempts = 1
         code_env = sign_envelope(
@@ -423,7 +424,12 @@ def run_teamwork_task(
                     details={"task_id": task_id, "feedback": feedback},
                 )
                 pause("before_coder_retry")
-                code = llm.write_code(plan_body["payload"]["spec"], attempt=2, feedback=feedback)
+                code = llm.write_code(
+                    plan_body["payload"]["spec"],
+                    attempt=2,
+                    feedback=feedback,
+                    should_stop=stop_fn,
+                )
                 attempts = 2
                 retried = True
                 retry_env = sign_envelope(
@@ -459,7 +465,9 @@ def run_teamwork_task(
         if hidden_eval["status"] == "stopped":
             raise InterruptedError("Stopped during hidden-test execution.")
     except (InterruptedError, AgentStoppedError) as exc:
-        return _finish_stopped(str(exc))
+        return _finish_halted("stopped", "task_stopped", "human", str(exc))
+    except LLMAPIError as exc:
+        return _finish_halted("api_error", "task_api_error", "system", str(exc))
 
     passed_hidden = hidden_eval["passed"]
     status = "completed" if passed_hidden else "failed"

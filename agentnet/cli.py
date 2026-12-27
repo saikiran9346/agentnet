@@ -19,7 +19,7 @@ from agentnet.crypto import (
     sign_owner_authorization,
 )
 from agentnet.db import DEFAULT_DB_PATH, connect, init_db
-from agentnet.llm import LLMClient
+from agentnet.llm import LLMAPIError, LLMClient
 from agentnet.registry import (
     STARTING_REPUTATION,
     enroll_owner,
@@ -198,10 +198,18 @@ def cmd_run_teamwork(args: argparse.Namespace) -> int:
     slow_delay = 2.5 if args.slow else 0.0
     if args.slow:
         print(f"Running in --slow mode on {args.db} (2.5s pause between stages). Stop from another terminal!", flush=True)
+    try:
+        llm = LLMClient(mode=args.llm, scenario=args.scenario)
+    except LLMAPIError as exc:
+        print(f"LLM setup error: {exc}")
+        _print_tip(conn)
+        return 1
+
+    print(f"LLM mode: {llm.mode}" + (f" (model={llm.model})" if llm.mode == "live" else ""))
     result = run_teamwork_task(
         conn,
         agent_keys=agent_keys,
-        llm=LLMClient(mode=args.mode, scenario=args.scenario),
+        llm=llm,
         slow_delay=slow_delay,
         on_progress=(lambda line: print(f"  [live] {line}", flush=True)) if args.slow else None,
     )
@@ -220,7 +228,10 @@ def cmd_run_teamwork(args: argparse.Namespace) -> int:
         for ch in rep_changes:
             print(f"  {ch['agent_id']:<12} {ch['before']:5.1f} -> {ch['after']:5.1f} ({ch['delta']:+.1f})  {ch['reason']}")
     elif result.get("interrupted"):
-        print("Reputation changes: NONE (task was interrupted by human stop).")
+        if result["status"] == "api_error":
+            print("Reputation changes: NONE (LLM API error is not the agent's fault).")
+        else:
+            print("Reputation changes: NONE (task was interrupted by human stop).")
     _print_tip(conn)
     if result.get("interrupted"):
         return 2
@@ -339,7 +350,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify.set_defaults(func=cmd_verify_log)
 
     p_team = sub.add_parser("run-teamwork", help="Run the 3-agent teamwork demo on a fresh DB.")
-    p_team.add_argument("--mode", default="mock", choices=["mock", "live"])
+    p_team.add_argument("--llm", default="mock", choices=["mock", "live"], help="Default is mock; pass --llm live for Gemini.")
     p_team.add_argument("--scenario", default="normal", choices=["normal", "wrong_tester", "bad_coder"])
     p_team.add_argument("--slow", action="store_true", help="Pause between stages so stop can be demoed live.")
     p_team.set_defaults(func=cmd_run_teamwork)
