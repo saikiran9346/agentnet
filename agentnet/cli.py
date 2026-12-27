@@ -21,7 +21,7 @@ from agentnet.crypto import (
 from agentnet.db import DEFAULT_DB_PATH, connect, init_db
 from agentnet.llm import LLMAPIError, LLMClient
 from agentnet.registry import (
-    STARTING_REPUTATION,
+    enroll_and_register,
     enroll_owner,
     get_agent,
     list_agents,
@@ -144,13 +144,8 @@ def cmd_verify_log(args: argparse.Namespace) -> int:
 
 def seed_demo_team(conn):
     """Enroll owners and register two coders and two testers, ALL starting at 30.0."""
-    agent_keys = {}
     owners = {}
-    for owner_id in ("alice", "bob", "carol", "dave", "frank"):
-        priv, pub = generate_keypair()
-        enroll_owner(conn, owner_id=owner_id, public_key_b64=pub)
-        owners[owner_id] = priv
-
+    agent_keys = {}
     specs = [
         ("planner-1", "alice", "planner", ["planning", "specs"], ["read_task", "write_plan"]),
         ("coder-a", "bob", "coder", ["python", "parsing"], ["read_task", "submit_code"]),
@@ -159,27 +154,10 @@ def seed_demo_team(conn):
         ("tester-2", "frank", "tester", ["testing", "python"], ["read_task", "submit_tests"]),
     ]
     for agent_id, owner, role, skills, perms in specs:
-        priv, pub = generate_keypair()
-        auth = sign_owner_authorization(
-            owners[owner],
-            owner_id=owner,
-            agent_id=agent_id,
-            role=role,
-            skills=skills,
-            permissions=perms,
-            agent_public_key_b64=pub,
+        enroll_and_register(
+            conn, owners, agent_keys,
+            agent_id=agent_id, owner=owner, role=role, skills=skills, permissions=perms,
         )
-        register_agent(
-            conn,
-            agent_id=agent_id,
-            owner=owner,
-            role=role,
-            skills=skills,
-            permissions=perms,
-            public_key_b64=pub,
-            owner_auth=auth,
-        )
-        agent_keys[agent_id] = priv
     return agent_keys
 
 

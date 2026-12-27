@@ -199,11 +199,11 @@ def test_planner_spec_is_passed_verbatim_to_tester_and_coder(conn):
 
         def write_tests(self, spec: str, *, tester_id: str = "", attempt: int = 1, **kwargs):
             seen["tester_spec"] = spec
-            return super().write_tests(spec, tester_id=tester_id, attempt=attempt)
+            return super().write_tests(spec, task=kwargs.get("task"), tester_id=tester_id, attempt=attempt)
 
         def write_code(self, spec: str, *, attempt: int = 1, feedback: str = "", **kwargs) -> str:
             seen["coder_specs"].append(spec)
-            return super().write_code(spec, attempt=attempt, feedback=feedback)
+            return super().write_code(spec, task=kwargs.get("task"), attempt=attempt, feedback=feedback)
 
     result = run_teamwork_task(conn, agent_keys=keys, llm=SpyLLM(mode="mock", scenario="normal"))
     assert result["passed_hidden"] is True

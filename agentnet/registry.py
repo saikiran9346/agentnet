@@ -8,7 +8,12 @@ import time
 from typing import Any
 
 from agentnet.audit import log_event
-from agentnet.crypto import normalize_id, verify_owner_authorization
+from agentnet.crypto import (
+    generate_keypair,
+    normalize_id,
+    sign_owner_authorization,
+    verify_owner_authorization,
+)
 
 STARTING_REPUTATION = 30.0
 VALID_STATUSES = ("active", "stopped")
@@ -199,3 +204,45 @@ def list_agents(
 def has_permission(agent: dict[str, Any], permission: str) -> bool:
     """Return True if the agent profile grants the requested permission."""
     return permission.strip().lower() in agent.get("permissions", [])
+
+
+def enroll_and_register(
+    conn: sqlite3.Connection,
+    owners: dict[str, Any],
+    agent_keys: dict[str, Any],
+    *,
+    agent_id: str,
+    owner: str,
+    role: str,
+    skills: list[str] | tuple[str, ...] | set[str],
+    permissions: list[str] | tuple[str, ...] | set[str],
+) -> dict[str, Any]:
+    """Shared helper: enroll owner if new, sign owner authorization, and register agent."""
+    oid = normalize_id(owner)
+    aid = normalize_id(agent_id)
+    if oid not in owners:
+        opriv, opub = generate_keypair()
+        enroll_owner(conn, owner_id=oid, public_key_b64=opub)
+        owners[oid] = opriv
+    apriv, apub = generate_keypair()
+    auth = sign_owner_authorization(
+        owners[oid],
+        owner_id=oid,
+        agent_id=aid,
+        role=role,
+        skills=list(skills),
+        permissions=list(permissions),
+        agent_public_key_b64=apub,
+    )
+    agent = register_agent(
+        conn,
+        agent_id=aid,
+        owner=oid,
+        role=role,
+        skills=skills,
+        permissions=permissions,
+        public_key_b64=apub,
+        owner_auth=auth,
+    )
+    agent_keys[aid] = apriv
+    return agent

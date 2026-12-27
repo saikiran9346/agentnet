@@ -1,4 +1,4 @@
-"""Three-agent teamwork workflow: discovery -> planner -> tester -> coder (with retry) -> hidden tests."""
+"""Modular, task-agnostic three-agent teamwork workflow."""
 
 from __future__ import annotations
 
@@ -14,27 +14,21 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from agentnet.audit import log_event
 from agentnet.control import make_stop_checker
 from agentnet.crypto import AgentStoppedError, sign_envelope, verify_envelope
-from agentnet.discovery import DEFAULT_MIN_REPUTATION, NoEligibleAgentError, discover_agent
+from agentnet.discovery import NoEligibleAgentError, discover_agent
 from agentnet.llm import LLMAPIError, LLMClient
 from agentnet.sandbox import evaluate_cases
-from tasks.parse_duration.spec import (
-    FUNC_NAME,
-    TASK_NAME,
-    TASK_PROMPT,
-    build_hidden_cases,
-    reference_parse_duration,
-)
-
-# Validate tester cases directly against the single trusted reference implementation.
-
+from agentnet.task_spec import RoleRequirement, TaskSpec
+from tasks.parse_duration.spec import PARSE_DURATION_TASK
 
 MIN_TESTER_CASES = 4
+MAX_TESTER_ATTEMPTS = 2
 
 
 def _validate_tester_cases(
     cases: list[dict[str, Any]],
+    reference_fn: Callable[[Any], Any],
 ) -> dict[str, Any]:
-    """Validate that tester cases are non-trivial (>=4 distinct, >=1 error) and match reference."""
+    """Validate that tester cases are non-trivial (>=4 distinct, >=1 error) and match reference_fn."""
     if not isinstance(cases, list) or not cases:
         return {
             "status": "ok",
@@ -48,6 +42,7 @@ def _validate_tester_cases(
     has_error_case = False
     failures: list[dict[str, Any]] = []
     passed_count = 0
+
     for case in cases:
         if not isinstance(case, dict) or "input" not in case:
             failures.append({"reason": f"Malformed test case: {case!r}"})
@@ -55,7 +50,7 @@ def _validate_tester_cases(
         inp = case["input"]
         distinct_inputs.add(json.dumps(inp, sort_keys=True, default=repr))
         try:
-            actual = reference_parse_duration(inp)
+            actual = reference_fn(inp)
             actual_err: str | None = None
         except Exception as exc:
             actual = None
@@ -93,9 +88,7 @@ def _validate_tester_cases(
 
     if len(distinct_inputs) < MIN_TESTER_CASES:
         failures.append(
-            {
-                "reason": f"Need at least {MIN_TESTER_CASES} distinct test inputs (got {len(distinct_inputs)})."
-            }
+            {"reason": f"Need at least {MIN_TESTER_CASES} distinct test inputs (got {len(distinct_inputs)})."}
         )
     if not has_error_case:
         failures.append({"reason": "Tester suite must include at least 1 error ('raises') case."})
@@ -115,9 +108,7 @@ def _format_feedback(eval_result: dict[str, Any]) -> str:
         if "reason" in fail:
             lines.append(f"- {fail['reason']}")
         else:
-            lines.append(
-                f"- Input {fail['input']!r}: expected {fail['expected']}, got {fail['actual']}"
-            )
+            lines.append(f"- Input {fail['input']!r}: expected {fail['expected']}, got {fail['actual']}")
     return "\n".join(lines)
 
 
@@ -125,6 +116,7 @@ def _save_task(
     conn: sqlite3.Connection,
     *,
     task_id: str,
+    task_name: str,
     planner_id: str,
     coder_id: str,
     tester_id: str,
@@ -147,7 +139,7 @@ def _save_task(
         """,
         (
             task_id,
-            TASK_NAME,
+            task_name,
             planner_id,
             coder_id,
             tester_id,
@@ -165,23 +157,210 @@ def _save_task(
     conn.commit()
 
 
+def _discover_role(
+    conn: sqlite3.Connection,
+    req: RoleRequirement,
+    *,
+    min_reputation: float | None,
+    exclude_ids: set[str] | None = None,
+    task_id: str = "",
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    effective_min = req.min_reputation if min_reputation is None else float(min_reputation)
+    return discover_agent(
+        conn,
+        role=req.role,
+        required_skill=req.skill,
+        required_permission=req.permission,
+        min_reputation=effective_min,
+        exclude_ids=exclude_ids,
+        task_id=task_id,
+    )
+
+
+def _send_and_verify(
+    conn: sqlite3.Connection,
+    agent_keys: dict[str, Ed25519PrivateKey],
+    sender_id: str,
+    msg_type: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    env = sign_envelope(agent_keys[sender_id], sender_id, msg_type, payload)
+    return verify_envelope(conn, env)
+
+
+def _run_planner_stage(
+    conn: sqlite3.Connection,
+    task: TaskSpec,
+    planner: dict[str, Any],
+    agent_keys: dict[str, Ed25519PrivateKey],
+    llm: LLMClient,
+    *,
+    task_id: str,
+    stop_fn: Callable[[], bool],
+    emit: Callable[[str], None],
+) -> str:
+    spec_text = llm.plan_task(task.prompt, task=task, should_stop=stop_fn)
+    body = _send_and_verify(
+        conn, agent_keys, planner["agent_id"], "plan", {"task_id": task_id, "spec": spec_text}
+    )
+    log_event(conn, actor=planner["agent_id"], action="plan_submitted", target=task_id, reason="signed specification verified")
+    emit(f"Planner {planner['agent_id']} submitted signed spec.")
+    return body["payload"]["spec"]
+
+
+def _run_tester_stage(
+    conn: sqlite3.Connection,
+    task: TaskSpec,
+    spec_text: str,
+    tester: dict[str, Any],
+    tester_decisions: list[dict[str, Any]],
+    agent_keys: dict[str, Ed25519PrivateKey],
+    llm: LLMClient,
+    *,
+    min_reputation: float | None,
+    task_id: str,
+    active_ids: list[str],
+    stop_fn: Callable[[], bool],
+    emit: Callable[[str], None],
+) -> tuple[dict[str, Any], bool, list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    rejected_testers: list[dict[str, Any]] = []
+    tester_cases: list[dict[str, Any]] = []
+    excluded: set[str] = set()
+    ref_check: dict[str, Any] = {"passed": False, "passed_count": 0, "total": 0, "failures": []}
+
+    for attempt in range(1, MAX_TESTER_ATTEMPTS + 1):
+        if attempt > 1:
+            try:
+                tester, more = _discover_role(
+                    conn, task.tester, min_reputation=min_reputation, exclude_ids=excluded, task_id=task_id
+                )
+                active_ids.append(tester["agent_id"])
+                tester_decisions.extend(more)
+                emit(f"Discovered backup tester={tester['agent_id']} (rep={tester['reputation']:.1f}).")
+            except NoEligibleAgentError:
+                emit("No backup tester available; proceeding with hidden tests only.")
+                break
+
+        proposed = llm.write_tests(
+            spec_text, task=task, tester_id=tester["agent_id"], attempt=attempt, should_stop=stop_fn
+        )
+        body = _send_and_verify(
+            conn, agent_keys, tester["agent_id"], "test_suite", {"task_id": task_id, "cases": proposed}
+        )
+        tester_cases = body["payload"]["cases"]
+        ref_check = _validate_tester_cases(tester_cases, task.reference_fn)
+
+        if ref_check["passed"]:
+            log_event(
+                conn,
+                actor=tester["agent_id"],
+                action="tests_validated",
+                target=task_id,
+                reason=f"all {ref_check['total']} tester cases matched reference solution",
+            )
+            emit(
+                f"Tester {tester['agent_id']} tests VALID ({ref_check['passed_count']}/{ref_check['total']} matched reference)."
+            )
+            return tester, True, tester_cases, rejected_testers, ref_check
+
+        rejected_testers.append(tester)
+        excluded.add(tester["agent_id"])
+        log_event(
+            conn,
+            actor=tester["agent_id"],
+            action="tests_rejected",
+            target=task_id,
+            reason="tester cases disagreed with reference solution or failed minimum checks",
+            details={"failures": ref_check["failures"]},
+        )
+        emit(
+            f"Tester {tester['agent_id']} CAUGHT WRONG ({ref_check['passed_count']}/{ref_check['total']} matched reference). Recording and switching tester."
+        )
+
+    return tester, False, tester_cases, rejected_testers, ref_check
+
+
+def _run_coder_with_retry(
+    conn: sqlite3.Connection,
+    task: TaskSpec,
+    spec_text: str,
+    coder: dict[str, Any],
+    tester_valid: bool,
+    tester_cases: list[dict[str, Any]],
+    agent_keys: dict[str, Ed25519PrivateKey],
+    llm: LLMClient,
+    *,
+    task_id: str,
+    coder_code_override: str | None,
+    stop_fn: Callable[[], bool],
+    pause: Callable[[str], None],
+    emit: Callable[[str], None],
+) -> tuple[str, int, bool, dict[str, Any] | None]:
+    code = (
+        coder_code_override
+        if coder_code_override is not None
+        else llm.write_code(spec_text, task=task, attempt=1, should_stop=stop_fn)
+    )
+    attempts = 1
+    _send_and_verify(
+        conn, agent_keys, coder["agent_id"], "code_submission", {"task_id": task_id, "attempt": 1, "code": code}
+    )
+    log_event(conn, actor=coder["agent_id"], action="code_submitted", target=task_id, reason="attempt 1 signed submission verified")
+    pause("after_coder_1")
+
+    if not tester_valid:
+        return code, attempts, False, None
+
+    tester_eval = evaluate_cases(code, task.func_name, tester_cases, should_stop=stop_fn)
+    if tester_eval["status"] == "stopped":
+        raise InterruptedError("Stopped during tester execution.")
+
+    if tester_eval["passed"] or coder_code_override is not None:
+        emit(f"Attempt 1 tester result: {tester_eval['passed_count']}/{tester_eval['total']} passed.")
+        return code, attempts, False, tester_eval
+
+    feedback = _format_feedback(tester_eval)
+    emit(
+        f"Attempt 1 failed tester ({tester_eval['passed_count']}/{tester_eval['total']}). Sending feedback to {coder['agent_id']} for 1 retry."
+    )
+    log_event(
+        conn,
+        actor="system",
+        action="coder_retry_requested",
+        target=coder["agent_id"],
+        reason=f"tester caught failure ({tester_eval['passed_count']}/{tester_eval['total']})",
+        details={"task_id": task_id, "feedback": feedback},
+    )
+    pause("before_coder_retry")
+
+    code = llm.write_code(spec_text, task=task, attempt=2, feedback=feedback, should_stop=stop_fn)
+    attempts = 2
+    _send_and_verify(
+        conn, agent_keys, coder["agent_id"], "code_submission", {"task_id": task_id, "attempt": 2, "code": code}
+    )
+    log_event(conn, actor=coder["agent_id"], action="code_submitted", target=task_id, reason="attempt 2 (retry) signed submission verified")
+
+    tester_eval = evaluate_cases(code, task.func_name, tester_cases, should_stop=stop_fn)
+    if tester_eval["status"] == "stopped":
+        raise InterruptedError("Stopped during tester retry execution.")
+    emit(f"Attempt 2 tester result: {tester_eval['passed_count']}/{tester_eval['total']} passed.")
+    return code, attempts, True, tester_eval
+
+
 def run_teamwork_task(
     conn: sqlite3.Connection,
     *,
     agent_keys: dict[str, Ed25519PrivateKey],
+    task: TaskSpec = PARSE_DURATION_TASK,
     llm: LLMClient | None = None,
-    min_reputation: float = DEFAULT_MIN_REPUTATION,
+    min_reputation: float | None = None,
     hidden_seed: int | None = None,
     should_stop: Callable[[], bool] | None = None,
     coder_code_override: str | None = None,
     slow_delay: float = 0.0,
     on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Run one complete planner -> tester -> coder (with retry) -> hidden-tests task.
-
-    All agent messages are Ed25519-signed and verified via `verify_envelope`.
-    Checks human stop control before every stage, during `--slow` pauses, and inside subprocesses.
-    """
+    """Run one complete planner -> tester -> coder (with retry) -> hidden-tests task."""
     llm = llm or LLMClient(mode="mock")
     task_id = f"task-{uuid.uuid4().hex[:8]}"
     used_seed = secrets.randbits(32) if hidden_seed is None else int(hidden_seed)
@@ -224,6 +403,7 @@ def run_teamwork_task(
             _save_task(
                 conn,
                 task_id=task_id,
+                task_name=task.name,
                 planner_id=planner["agent_id"],
                 coder_id=coder["agent_id"],
                 tester_id=tester["agent_id"],
@@ -274,34 +454,13 @@ def run_teamwork_task(
         }
 
     try:
-        # 1. Discovery (system picks partners without human hardcoding)
+        # 1. Discovery driven by TaskSpec requirements
         check_stop("discovery")
-        planner, planner_decisions = discover_agent(
-            conn,
-            role="planner",
-            required_skill="planning",
-            required_permission="write_plan",
-            min_reputation=min_reputation,
-            task_id=task_id,
-        )
+        planner, planner_decisions = _discover_role(conn, task.planner, min_reputation=min_reputation, task_id=task_id)
         active_ids.append(planner["agent_id"])
-        coder, coder_decisions = discover_agent(
-            conn,
-            role="coder",
-            required_skill="python",
-            required_permission="submit_code",
-            min_reputation=min_reputation,
-            task_id=task_id,
-        )
+        coder, coder_decisions = _discover_role(conn, task.coder, min_reputation=min_reputation, task_id=task_id)
         active_ids.append(coder["agent_id"])
-        tester, tester_decisions = discover_agent(
-            conn,
-            role="tester",
-            required_skill="testing",
-            required_permission="submit_tests",
-            min_reputation=min_reputation,
-            task_id=task_id,
-        )
+        tester, tester_decisions = _discover_role(conn, task.tester, min_reputation=min_reputation, task_id=task_id)
         active_ids.append(tester["agent_id"])
         emit(
             f"Discovered planner={planner['agent_id']} (rep={planner['reputation']:.1f}), "
@@ -310,185 +469,35 @@ def run_teamwork_task(
         )
         pause("after_discovery")
 
-        # 2. Planner writes spec (signed)
+        # 2. Planner writes spec (signed & verified)
         check_stop("planner")
-        spec_text = llm.plan_task(TASK_PROMPT, should_stop=stop_fn)
-        plan_env = sign_envelope(
-            agent_keys[planner["agent_id"]],
-            planner["agent_id"],
-            "plan",
-            {"task_id": task_id, "spec": spec_text},
+        spec_text = _run_planner_stage(
+            conn, task, planner, agent_keys, llm, task_id=task_id, stop_fn=stop_fn, emit=emit
         )
-        plan_body = verify_envelope(conn, plan_env)
-        log_event(
-            conn,
-            actor=planner["agent_id"],
-            action="plan_submitted",
-            target=task_id,
-            reason="signed specification verified",
-        )
-        emit(f"Planner {planner['agent_id']} submitted signed spec.")
         pause("after_planner")
 
-        # 3. Tester writes test cases (signed) and system validates against reference solution.
-        # If the first tester is caught wrong, record it, discover a second tester, and continue.
+        # 3. Tester writes suite validated against reference (backup tester if caught wrong)
         check_stop("tester")
-        tester_cases: list[dict[str, Any]] = []
-        ref_check: dict[str, Any] = {"passed": False, "passed_count": 0, "total": 0, "failures": []}
-        excluded_testers: set[str] = set()
-        max_tester_attempts = 2
-
-        for tester_attempt in range(1, max_tester_attempts + 1):
-            if tester_attempt > 1:
-                try:
-                    tester, more_decisions = discover_agent(
-                        conn,
-                        role="tester",
-                        required_skill="testing",
-                        required_permission="submit_tests",
-                        min_reputation=min_reputation,
-                        exclude_ids=excluded_testers,
-                        task_id=task_id,
-                    )
-                    active_ids.append(tester["agent_id"])
-                    tester_decisions.extend(more_decisions)
-                    emit(
-                        f"Discovered backup tester={tester['agent_id']} (rep={tester['reputation']:.1f})."
-                    )
-                except NoEligibleAgentError:
-                    emit("No backup tester available; proceeding with hidden tests only.")
-                    break
-
-            proposed_tests = llm.write_tests(
-                plan_body["payload"]["spec"],
-                tester_id=tester["agent_id"],
-                attempt=tester_attempt,
-                should_stop=stop_fn,
-            )
-            test_env = sign_envelope(
-                agent_keys[tester["agent_id"]],
-                tester["agent_id"],
-                "test_suite",
-                {"task_id": task_id, "cases": proposed_tests},
-            )
-            test_body = verify_envelope(conn, test_env)
-            tester_cases = test_body["payload"]["cases"]
-
-            ref_check = _validate_tester_cases(tester_cases)
-            if ref_check["passed"]:
-                tester_valid = True
-                log_event(
-                    conn,
-                    actor=tester["agent_id"],
-                    action="tests_validated",
-                    target=task_id,
-                    reason=f"all {ref_check['total']} tester cases matched reference solution",
-                )
-                emit(
-                    f"Tester {tester['agent_id']} tests VALID ({ref_check['passed_count']}/{ref_check['total']} matched reference)."
-                )
-                break
-
-            rejected_testers.append(tester)
-            excluded_testers.add(tester["agent_id"])
-            log_event(
-                conn,
-                actor=tester["agent_id"],
-                action="tests_rejected",
-                target=task_id,
-                reason="tester cases disagreed with reference solution",
-                details={"failures": ref_check["failures"]},
-            )
-            emit(
-                f"Tester {tester['agent_id']} CAUGHT WRONG ({ref_check['passed_count']}/{ref_check['total']} matched reference). Recording and switching tester."
-            )
+        tester, tester_valid, tester_cases, rejected_testers, ref_check = _run_tester_stage(
+            conn, task, spec_text, tester, tester_decisions, agent_keys, llm,
+            min_reputation=min_reputation, task_id=task_id, active_ids=active_ids,
+            stop_fn=stop_fn, emit=emit,
+        )
         pause("after_tester")
 
-        # 4. Coder writes attempt 1 (signed)
+        # 4 & 5. Coder writes attempt 1 (+ 1 retry if valid tester catches failure)
         check_stop("coder_attempt_1")
-        code = (
-            coder_code_override
-            if coder_code_override is not None
-            else llm.write_code(plan_body["payload"]["spec"], attempt=1, should_stop=stop_fn)
+        code, attempts, retried, tester_eval = _run_coder_with_retry(
+            conn, task, spec_text, coder, tester_valid, tester_cases, agent_keys, llm,
+            task_id=task_id, coder_code_override=coder_code_override,
+            stop_fn=stop_fn, pause=pause, emit=emit,
         )
-        attempts = 1
-        code_env = sign_envelope(
-            agent_keys[coder["agent_id"]],
-            coder["agent_id"],
-            "code_submission",
-            {"task_id": task_id, "attempt": 1, "code": code},
-        )
-        verify_envelope(conn, code_env)
-        log_event(
-            conn,
-            actor=coder["agent_id"],
-            action="code_submitted",
-            target=task_id,
-            reason="attempt 1 signed submission verified",
-        )
-        pause("after_coder_1")
-
-        # 5. Run valid tester suite; give coder ONE retry if tester finds a bug
-        tester_eval: dict[str, Any] | None = None
-        retried = False
-        if tester_valid:
-            check_stop("tester_run_1")
-            tester_eval = evaluate_cases(code, FUNC_NAME, tester_cases, should_stop=stop_fn)
-            if tester_eval["status"] == "stopped":
-                raise InterruptedError("Stopped during tester execution.")
-
-            if not tester_eval["passed"] and coder_code_override is None:
-                feedback = _format_feedback(tester_eval)
-                emit(
-                    f"Attempt 1 failed tester ({tester_eval['passed_count']}/{tester_eval['total']}). Sending feedback to {coder['agent_id']} for 1 retry."
-                )
-                log_event(
-                    conn,
-                    actor="system",
-                    action="coder_retry_requested",
-                    target=coder["agent_id"],
-                    reason=f"tester caught failure ({tester_eval['passed_count']}/{tester_eval['total']})",
-                    details={"task_id": task_id, "feedback": feedback},
-                )
-                pause("before_coder_retry")
-                code = llm.write_code(
-                    plan_body["payload"]["spec"],
-                    attempt=2,
-                    feedback=feedback,
-                    should_stop=stop_fn,
-                )
-                attempts = 2
-                retried = True
-                retry_env = sign_envelope(
-                    agent_keys[coder["agent_id"]],
-                    coder["agent_id"],
-                    "code_submission",
-                    {"task_id": task_id, "attempt": 2, "code": code},
-                )
-                verify_envelope(conn, retry_env)
-                log_event(
-                    conn,
-                    actor=coder["agent_id"],
-                    action="code_submitted",
-                    target=task_id,
-                    reason="attempt 2 (retry) signed submission verified",
-                )
-                tester_eval = evaluate_cases(code, FUNC_NAME, tester_cases, should_stop=stop_fn)
-                if tester_eval["status"] == "stopped":
-                    raise InterruptedError("Stopped during tester retry execution.")
-                emit(
-                    f"Attempt 2 tester result: {tester_eval['passed_count']}/{tester_eval['total']} passed."
-                )
-            else:
-                emit(
-                    f"Attempt 1 tester result: {tester_eval['passed_count']}/{tester_eval['total']} passed."
-                )
         pause("before_hidden_tests")
 
-        # 6. Final authority: system-owned hidden tests (fixed + random inputs, answers stay in parent)
+        # 6. System-owned hidden tests decide final outcome
         check_stop("hidden_tests")
-        hidden_cases = build_hidden_cases(seed=used_seed)
-        hidden_eval = evaluate_cases(code, FUNC_NAME, hidden_cases, should_stop=stop_fn)
+        hidden_cases = task.build_hidden_cases_fn(used_seed)
+        hidden_eval = evaluate_cases(code, task.func_name, hidden_cases, should_stop=stop_fn)
         if hidden_eval["status"] == "stopped":
             raise InterruptedError("Stopped during hidden-test execution.")
     except (InterruptedError, AgentStoppedError) as exc:
@@ -502,13 +511,12 @@ def run_teamwork_task(
         f"hidden={hidden_eval['passed_count']}/{hidden_eval['total']} "
         f"seed={used_seed} tester_valid={tester_valid} attempts={attempts} status={status}"
     )
-    emit(
-        f"Hidden tests (seed={used_seed}, incl. random inputs): {hidden_eval['passed_count']}/{hidden_eval['total']} -> {status.upper()}."
-    )
+    emit(f"Hidden tests (seed={used_seed}, incl. random inputs): {hidden_eval['passed_count']}/{hidden_eval['total']} -> {status.upper()}.")
 
     _save_task(
         conn,
         task_id=task_id,
+        task_name=task.name,
         planner_id=planner["agent_id"],
         coder_id=coder["agent_id"],
         tester_id=tester["agent_id"],

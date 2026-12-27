@@ -1,7 +1,8 @@
-"""Single LLM interface for all agents (mock default; Gemini OpenAI-compatible live mode).
+"""Single task-agnostic LLM interface (mock default; Gemini OpenAI-compatible live mode).
 
 Mock mode is ALWAYS the default. Live mode is only used when explicitly requested
 (e.g. `LLMClient(mode="live")` or CLI `--llm live`).
+No task-specific names, code, or test cases live in this module — they come from TaskSpec.
 """
 
 from __future__ import annotations
@@ -16,82 +17,10 @@ from typing import Any, Callable
 import requests
 from dotenv import load_dotenv
 
+from agentnet.task_spec import TaskSpec
+
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
-
-# First-attempt mock code intentionally forgets duplicate-unit checks so the
-# tester catches it and the coder retry meaningfully fixes it.
-_MOCK_CODE_ATTEMPT_1 = '''
-import re
-
-def parse_duration(text: str) -> int:
-    if not isinstance(text, str):
-        raise ValueError("Expected a string")
-    cleaned = text.strip()
-    if not cleaned:
-        raise ValueError("Empty duration")
-    units = {"h": 3600, "m": 60, "s": 1}
-    total = 0
-    pos = 0
-    found = False
-    for m in re.finditer(r"(\\d+)\\s*([hms])", cleaned, re.IGNORECASE):
-        if cleaned[pos:m.start()].strip():
-            raise ValueError("Unexpected text")
-        total += int(m.group(1)) * units[m.group(2).lower()]
-        pos = m.end()
-        found = True
-    if not found or cleaned[pos:].strip():
-        raise ValueError("Invalid duration")
-    return total
-'''.strip()
-
-_MOCK_CODE_ATTEMPT_2 = '''
-import re
-
-def parse_duration(text: str) -> int:
-    if not isinstance(text, str):
-        raise ValueError("Expected a string")
-    cleaned = text.strip()
-    if not cleaned:
-        raise ValueError("Empty duration")
-    units = {"h": 3600, "m": 60, "s": 1}
-    total = 0
-    pos = 0
-    seen = set()
-    for m in re.finditer(r"(\\d+)\\s*([hms])", cleaned, re.IGNORECASE):
-        if cleaned[pos:m.start()].strip():
-            raise ValueError("Unexpected text")
-        unit = m.group(2).lower()
-        if unit in seen:
-            raise ValueError(f"Duplicate unit: {unit}")
-        seen.add(unit)
-        total += int(m.group(1)) * units[unit]
-        pos = m.end()
-    if not seen or cleaned[pos:].strip():
-        raise ValueError("Invalid duration")
-    return total
-'''.strip()
-
-_MOCK_BAD_CODE = '''
-def parse_duration(text: str) -> int:
-    # Plausible-looking but wrong: ignores hours/minutes and never validates bad input.
-    digits = "".join(ch for ch in str(text) if ch.isdigit())
-    return int(digits) if digits else 0
-'''.strip()
-
-_MOCK_VALID_TESTS = [
-    {"input": "1h 30m", "expected": 5400},
-    {"input": "45s", "expected": 45},
-    {"input": "2H 10m 5s", "expected": 7805},
-    {"input": "1h 2h", "raises": "ValueError"},
-    {"input": "-10s", "raises": "ValueError"},
-    {"input": "bad", "raises": "ValueError"},
-]
-
-_MOCK_WRONG_TESTS = [
-    {"input": "1h", "expected": 60},  # Wrong! 1h is 3600 seconds, not 60.
-    {"input": "30s", "expected": 30},
-]
 
 _FENCE_RE = re.compile(r"^\s*```(?:[a-zA-Z0-9_+-]+)?\s*\n(.*?)\n\s*```\s*$", re.DOTALL)
 
@@ -118,7 +47,6 @@ def strip_code_fences(text: str) -> str:
     match = _FENCE_RE.match(stripped)
     if match:
         return match.group(1).strip()
-    # Handle cases where prose wraps a fenced block.
     inner = re.search(r"```(?:[a-zA-Z0-9_+-]+)?\s*\n(.*?)\n\s*```", stripped, re.DOTALL)
     if inner:
         return inner.group(1).strip()
@@ -131,7 +59,6 @@ def extract_json_array(text: str) -> list[dict[str, Any]]:
     try:
         parsed = json.loads(cleaned)
     except json.JSONDecodeError:
-        # Try locating the first [...] slice if extra commentary was returned.
         start = cleaned.find("[")
         end = cleaned.rfind("]")
         if start == -1 or end == -1 or end <= start:
@@ -146,7 +73,7 @@ def extract_json_array(text: str) -> list[dict[str, Any]]:
 
 
 class LLMClient:
-    """Provider-agnostic LLM gateway (defaults to 'mock' unless explicitly set to 'live')."""
+    """Provider-agnostic, task-agnostic LLM gateway (defaults to 'mock')."""
 
     def __init__(
         self,
@@ -169,7 +96,6 @@ class LLMClient:
         self.retry_backoff_seconds = float(retry_backoff_seconds)
 
         if self.mode == "live":
-            # Load .env silently without overriding already-set environment variables.
             load_dotenv(override=False)
             self._api_key = (api_key if api_key is not None else os.getenv("LLM_API_KEY", "")).strip()
             self.base_url = (base_url or os.getenv("LLM_BASE_URL", DEFAULT_GEMINI_BASE_URL)).strip().rstrip("/")
@@ -294,17 +220,15 @@ class LLMClient:
         self,
         task_prompt: str,
         *,
+        task: TaskSpec | None = None,
         should_stop: Callable[[], bool] | None = None,
     ) -> str:
         if self.mode == "mock":
+            mock = task.mock_data if task is not None else {}
             return json.dumps(
                 {
-                    "function": "parse_duration(text: str) -> int",
-                    "rules": [
-                        "Parse integer values with units h (3600s), m (60s), s (1s) in any order.",
-                        "Case-insensitive and tolerate whitespace between tokens and numbers.",
-                        "Raise ValueError for empty/non-string input, negatives, junk text, unknown or duplicate units.",
-                    ],
+                    "function": task.signature if task is not None else "target_fn",
+                    "rules": mock.get("rules", ["Satisfy the task specification."]),
                     "prompt_summary": task_prompt[:80],
                 },
                 indent=2,
@@ -319,21 +243,22 @@ class LLMClient:
         self,
         spec: str,
         *,
+        task: TaskSpec | None = None,
         attempt: int = 1,
         feedback: str = "",
         should_stop: Callable[[], bool] | None = None,
     ) -> str:
         if self.mode == "mock":
+            mock = task.mock_data if task is not None else {}
             if self.scenario == "bad_coder":
-                return _MOCK_BAD_CODE
-            if self.scenario == "always_good":
-                return _MOCK_CODE_ATTEMPT_2
-            if attempt == 1:
-                return _MOCK_CODE_ATTEMPT_1
-            return _MOCK_CODE_ATTEMPT_2
+                return mock["bad_code"]
+            if self.scenario == "always_good" or attempt > 1:
+                return mock["code_attempt_2"]
+            return mock["code_attempt_1"]
 
+        target_sig = task.signature if task is not None else "the requested function"
         user_prompt = (
-            "Write pure Python code (standard library only) implementing `parse_duration(text: str) -> int` "
+            f"Write pure Python code (standard library only) implementing `{target_sig}` "
             "matching this specification. Return ONLY Python code, no explanations.\n\n"
             f"SPEC:\n{spec}"
         )
@@ -351,20 +276,23 @@ class LLMClient:
         self,
         spec: str,
         *,
+        task: TaskSpec | None = None,
         tester_id: str = "",
         attempt: int = 1,
         should_stop: Callable[[], bool] | None = None,
     ) -> list[dict[str, Any]]:
         if self.mode == "mock":
+            mock = task.mock_data if task is not None else {}
             if self.scenario == "wrong_tester" and attempt == 1:
-                return list(_MOCK_WRONG_TESTS)
-            return list(_MOCK_VALID_TESTS)
+                return list(mock["wrong_tests"])
+            return list(mock["valid_tests"])
 
+        target_fn = task.func_name if task is not None else "the requested function"
         user_prompt = (
-            "Based on this specification, output a JSON array of 6 to 8 test cases for `parse_duration(text)`. "
-            "Each item must be either {\"input\": \"...\", \"expected\": <int>} or "
-            "{\"input\": \"...\", \"raises\": \"ValueError\"}. "
-            "Include valid multi-unit inputs, case/whitespace variation, duplicate unit error, negative error, and invalid text. "
+            f"Based on this specification, output a JSON array of 6 to 8 test cases for `{target_fn}`. "
+            "Each item must be either {\"input\": ..., \"expected\": ...} or "
+            "{\"input\": ..., \"raises\": \"ValueError\"}. "
+            "Include diverse valid cases and at least one error case. "
             "Return ONLY the JSON array.\n\n"
             f"SPEC:\n{spec}"
         )

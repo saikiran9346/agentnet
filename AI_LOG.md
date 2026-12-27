@@ -82,3 +82,10 @@ An honest record of what AI generated, what went wrong, and what I changed or re
   - Low-reputation soft-lock: `coder-a` hit `6.0` (`< 10.0`) after 3 bad tasks with no recovery path.
   - Cross-owner collusion across a 3rd enrolled owner (`oscar`) still adds another `+12.0` (`42.0 -> 54.0`).
 - **Changed / rejected by user:** Chose strict-judge options 1 and 2 with TDD-first failing tests, leaving options 3–6 out for now.
+
+## Options 3 & 4: TaskSpec Refactor & Cleanup (27 Dec 2026)
+
+- **Live Gemini re-check:** Ran `run-teamwork --llm live` (`gemini-3.5-flash-lite`) against the stricter v2 tester and type-check rules before refactoring — passed first try (`7/7` valid tester cases, `20/20` hidden tests, seed `3149005861`, `coder-a 30.0 -> 40.0`, `planner-1 30.0 -> 34.0`, `tester-1 30.0 -> 35.0`).
+- **Generated / refactored:** Added `agentnet/task_spec.py` (`RoleRequirement`, `TaskSpec`); moved `PARSE_DURATION_TASK` and task mock fixtures into `tasks/parse_duration/spec.py`; made `agentnet/llm.py` task-agnostic (zero `parse_duration` references); split `agentnet/teamwork.py` into small stage functions (`_discover_role`, `_send_and_verify`, `_run_planner_stage`, `_run_tester_stage`, `_run_coder_with_retry`); added shared `enroll_and_register()` helper in `agentnet/registry.py` reused by `cli.py` and `attacks.py`; noted in `DESIGN.md` that the owner-pair cap also slows honest repeat collaboration.
+- **Issues / fixes:** `SpyLLM` in `tests/test_discovery_teamwork.py` needed to forward `task=kwargs.get("task")` when calling `super().write_tests` / `super().write_code`. Fixed; all 40 tests, `demo.py`, and all 3 attacks match prior results apart from random seeds and IDs (e.g., `bad-work` caught `2/20` vs `5/20` depending on random seed, with identical reputation drops).
+- **Changed / rejected by user:** Requested no new tag until reviewing this refactor.

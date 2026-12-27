@@ -9,14 +9,12 @@ from agentnet.control import resume_agent, stop_agent
 from agentnet.crypto import (
     SecurityError,
     create_session_challenge,
-    generate_keypair,
     sign_envelope,
-    sign_owner_authorization,
     verify_session_response,
 )
 from agentnet.discovery import discover_agent
 from agentnet.llm import LLMClient
-from agentnet.registry import enroll_owner, get_agent, register_agent
+from agentnet.registry import enroll_and_register, get_agent
 from agentnet.reputation import (
     MAX_CREDITS_PER_OWNER_PAIR,
     MAX_POINTS_PER_OWNER_PAIR,
@@ -29,44 +27,8 @@ from agentnet.reputation import (
 from agentnet.teamwork import run_teamwork_task
 
 
-def _enroll_and_register(
-    conn: sqlite3.Connection,
-    owners: dict[str, Any],
-    agent_keys: dict[str, Any],
-    *,
-    agent_id: str,
-    owner: str,
-    role: str,
-    skills: list[str],
-    permissions: list[str],
-) -> None:
-    oid = owner.strip().lower()
-    aid = agent_id.strip().lower()
-    if oid not in owners:
-        opriv, opub = generate_keypair()
-        enroll_owner(conn, owner_id=oid, public_key_b64=opub)
-        owners[oid] = opriv
-    apriv, apub = generate_keypair()
-    auth = sign_owner_authorization(
-        owners[oid],
-        owner_id=oid,
-        agent_id=aid,
-        role=role,
-        skills=skills,
-        permissions=permissions,
-        agent_public_key_b64=apub,
-    )
-    register_agent(
-        conn,
-        agent_id=aid,
-        owner=oid,
-        role=role,
-        skills=skills,
-        permissions=permissions,
-        public_key_b64=apub,
-        owner_auth=auth,
-    )
-    agent_keys[aid] = apriv
+def _enroll_and_register(conn, owners, agent_keys, **kwargs):
+    return enroll_and_register(conn, owners, agent_keys, **kwargs)
 
 
 def run_impersonation_attack(conn: sqlite3.Connection) -> dict[str, Any]:
