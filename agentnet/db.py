@@ -63,6 +63,24 @@ def init_db(conn: sqlite3.Connection) -> None:
             value      TEXT NOT NULL,
             updated_at REAL NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS tasks (
+            task_id        TEXT PRIMARY KEY,
+            name           TEXT NOT NULL,
+            planner_id     TEXT NOT NULL,
+            coder_id       TEXT NOT NULL,
+            tester_id      TEXT NOT NULL,
+            status         TEXT NOT NULL,
+            attempts       INTEGER NOT NULL DEFAULT 0,
+            tester_valid   INTEGER NOT NULL DEFAULT 0,
+            passed_hidden  INTEGER NOT NULL DEFAULT 0,
+            summary        TEXT NOT NULL DEFAULT '',
+            created_at     REAL NOT NULL,
+            completed_at   REAL,
+            FOREIGN KEY (planner_id) REFERENCES agents(agent_id),
+            FOREIGN KEY (coder_id)   REFERENCES agents(agent_id),
+            FOREIGN KEY (tester_id)  REFERENCES agents(agent_id)
+        );
         """
     )
     conn.execute(

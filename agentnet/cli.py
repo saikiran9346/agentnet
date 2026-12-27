@@ -13,7 +13,9 @@ from agentnet.crypto import (
     sign_owner_authorization,
 )
 from agentnet.db import DEFAULT_DB_PATH, connect, init_db
+from agentnet.llm import LLMClient
 from agentnet.registry import STARTING_REPUTATION, enroll_owner, list_agents, list_owners, register_agent
+from agentnet.teamwork import run_teamwork_task
 
 
 def _split_csv(value: str) -> list[str]:
@@ -127,6 +129,67 @@ def cmd_verify_log(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def seed_demo_team(conn):
+    """Enroll owners and register a team with two coders (so discovery makes a real choice)."""
+    agent_keys = {}
+    owners = {}
+    for owner_id in ("alice", "bob", "carol", "dave"):
+        priv, pub = generate_keypair()
+        enroll_owner(conn, owner_id=owner_id, public_key_b64=pub)
+        owners[owner_id] = priv
+
+    specs = [
+        ("planner-1", "alice", "planner", ["planning", "specs"], ["read_task", "write_plan"], 30.0),
+        ("coder-novice", "bob", "coder", ["python", "parsing"], ["read_task", "submit_code"], 30.0),
+        ("coder-pro", "carol", "coder", ["python", "parsing"], ["read_task", "submit_code"], 45.0),
+        ("tester-1", "dave", "tester", ["testing", "python"], ["read_task", "submit_tests"], 30.0),
+    ]
+    for agent_id, owner, role, skills, perms, rep in specs:
+        priv, pub = generate_keypair()
+        auth = sign_owner_authorization(
+            owners[owner],
+            owner_id=owner,
+            agent_id=agent_id,
+            role=role,
+            skills=skills,
+            permissions=perms,
+            agent_public_key_b64=pub,
+        )
+        register_agent(
+            conn,
+            agent_id=agent_id,
+            owner=owner,
+            role=role,
+            skills=skills,
+            permissions=perms,
+            public_key_b64=pub,
+            owner_auth=auth,
+            reputation=rep,
+        )
+        agent_keys[agent_id] = priv
+    return agent_keys
+
+
+def cmd_run_teamwork(args: argparse.Namespace) -> int:
+    conn = connect(":memory:") if args.db == ":memory:" else connect(args.db)
+    init_db(conn)
+    agent_keys = seed_demo_team(conn)
+    result = run_teamwork_task(
+        conn,
+        agent_keys=agent_keys,
+        llm=LLMClient(mode=args.mode, scenario=args.scenario),
+    )
+    print(f"Task {result['task_id']} finished with status={result['status'].upper()}")
+    for line in result["transcript"]:
+        print(f"  - {line}")
+    print("Coder discovery decisions:")
+    for d in result["coder_decisions"]:
+        mark = "ELIGIBLE" if d["eligible"] else "SKIPPED "
+        print(f"  [{mark}] {d['agent_id']} (rep={d['reputation']:.1f}): {d['reason']}")
+    _print_tip(conn)
+    return 0 if result["passed_hidden"] or args.scenario == "bad_coder" else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agentnet", description="Social network for AI agents.")
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite database.")
@@ -162,6 +225,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_verify = sub.add_parser("verify-log", help="Verify the tamper-evident audit hash chain.")
     p_verify.add_argument("--expected-hash", default=None)
     p_verify.set_defaults(func=cmd_verify_log)
+
+    p_team = sub.add_parser("run-teamwork", help="Run the 3-agent teamwork demo on a fresh DB.")
+    p_team.add_argument("--mode", default="mock", choices=["mock", "live"])
+    p_team.add_argument("--scenario", default="normal", choices=["normal", "wrong_tester", "bad_coder"])
+    p_team.set_defaults(func=cmd_run_teamwork)
 
     return parser
 

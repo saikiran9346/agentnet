@@ -22,3 +22,10 @@ An honest record of what AI generated, what went wrong, and what I changed or re
   - Added explicit test proving Ed25519 signature verification fails if any of `sender_id`, `msg_type`, `payload`, `nonce`, or `timestamp` is modified.
   - Updated CLI `register` output to explicitly state when the agent private key is discarded (not saved) vs. written to `--key-out`.
 - **Changed / rejected by user:** Required owner key enrollment + signed owner authorization before starting Phase 2.
+
+## Phase 2: Discovery and Teamwork (Mock) (27 Dec 2026)
+
+- **Generated:** `agentnet/discovery.py`, `agentnet/sandbox.py`, `agentnet/llm.py`, `agentnet/teamwork.py`, `tasks/parse_duration/spec.py`, updated `agentnet/db.py` (`tasks` table) and `agentnet/cli.py` (`run-teamwork`), and `tests/test_discovery_teamwork.py`.
+- **Issues / fixes:**
+  - Initially duplicated the `parse_duration` reference solution as a string inside `agentnet/teamwork.py` to validate tester suites; simplified it to call `tasks.parse_duration.spec.reference_parse_duration` directly in the parent process so there is a single source of truth.
+- **Changed / rejected by user:** Built to match the approved refinements: child process never receives expected answers, randomized hidden inputs, empty temp folder, honest file-access limitation comment, two coders registered (`coder-novice` at 30.0, `coder-pro` at 45.0) with `min_reputation=10.0`, tester checked against reference solution, and 1 coder retry using tester feedback.
