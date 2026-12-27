@@ -14,7 +14,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+    load_pem_private_key,
+)
 
 from agentnet.audit import log_event
 
@@ -63,6 +69,183 @@ def load_public_key(public_key_b64: str) -> Ed25519PublicKey:
     """Decode a base64-encoded raw Ed25519 public key."""
     raw = base64.b64decode(public_key_b64.encode("ascii"), validate=True)
     return Ed25519PublicKey.from_public_bytes(raw)
+
+
+def private_key_to_pem(private_key: Ed25519PrivateKey) -> bytes:
+    """Serialize an Ed25519 private key as unencrypted PKCS8 PEM bytes."""
+    return private_key.private_bytes(
+        encoding=Encoding.PEM,
+        format=PrivateFormat.PKCS8,
+        encryption_algorithm=NoEncryption(),
+    )
+
+
+def load_private_key_pem(pem_bytes: bytes) -> Ed25519PrivateKey:
+    """Load an Ed25519 private key from PKCS8 PEM bytes."""
+    key = load_pem_private_key(pem_bytes, password=None)
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ValueError("Key file is not an Ed25519 private key.")
+    return key
+
+
+def sign_owner_authorization(
+    owner_private_key: Ed25519PrivateKey,
+    *,
+    owner_id: str,
+    agent_id: str,
+    role: str,
+    skills: list[str],
+    permissions: list[str],
+    agent_public_key_b64: str,
+    nonce: str | None = None,
+    timestamp: float | None = None,
+) -> dict[str, Any]:
+    """Sign an owner's approval to register a specific agent profile and public key."""
+    payload = {
+        "owner_id": owner_id.strip(),
+        "agent_id": agent_id.strip(),
+        "role": role.strip().lower(),
+        "skills": sorted({str(s).strip().lower() for s in skills if str(s).strip()}),
+        "permissions": sorted({str(p).strip().lower() for p in permissions if str(p).strip()}),
+        "public_key_b64": agent_public_key_b64.strip(),
+    }
+    return sign_envelope(
+        owner_private_key,
+        sender_id=owner_id.strip(),
+        msg_type="agent_registration",
+        payload=payload,
+        nonce=nonce,
+        timestamp=timestamp,
+    )
+
+
+def verify_owner_authorization(
+    conn: sqlite3.Connection,
+    auth_envelope: dict[str, Any],
+    *,
+    expected_owner: str,
+    expected_agent_id: str,
+    expected_role: str,
+    expected_skills: list[str],
+    expected_permissions: list[str],
+    expected_public_key_b64: str,
+    max_age_seconds: float = DEFAULT_MAX_AGE_SECONDS,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Verify an owner-signed agent registration proof against the owners table."""
+    if not isinstance(auth_envelope, dict):
+        raise InvalidSignatureError("Owner authorization must be a signed envelope dict.")
+
+    missing = [f for f in REQUIRED_ENVELOPE_FIELDS if f not in auth_envelope]
+    if missing:
+        raise InvalidSignatureError(
+            f"Owner authorization missing fields: {', '.join(missing)}"
+        )
+
+    owner_id = str(auth_envelope["sender_id"]).strip()
+    if owner_id != expected_owner.strip():
+        log_event(
+            conn,
+            actor=owner_id or "unknown",
+            action="registration_rejected",
+            target=expected_agent_id,
+            reason=f"owner mismatch: claimed '{expected_owner}' but signed by '{owner_id}'",
+        )
+        raise InvalidSignatureError(
+            f"Owner mismatch: registration claims '{expected_owner}', envelope sender is '{owner_id}'."
+        )
+
+    if str(auth_envelope["msg_type"]) != "agent_registration":
+        raise InvalidSignatureError("Owner authorization msg_type must be 'agent_registration'.")
+
+    row = conn.execute(
+        "SELECT public_key_b64 FROM owners WHERE owner_id = ?",
+        (owner_id,),
+    ).fetchone()
+    if row is None:
+        log_event(
+            conn,
+            actor=owner_id,
+            action="registration_rejected",
+            target=expected_agent_id,
+            reason="unenrolled owner",
+        )
+        raise UnknownAgentError(f"Owner '{owner_id}' is not enrolled.")
+
+    try:
+        ts = float(auth_envelope["timestamp"])
+    except (TypeError, ValueError) as exc:
+        raise InvalidSignatureError("Owner authorization timestamp must be a number.") from exc
+
+    current_time = time.time() if now is None else float(now)
+    age = current_time - ts
+    if abs(age) > max_age_seconds:
+        log_event(
+            conn,
+            actor=owner_id,
+            action="registration_rejected",
+            target=expected_agent_id,
+            reason=f"stale owner authorization (age={age:.1f}s)",
+        )
+        raise StaleMessageError(f"Owner authorization timestamp outside window ({age:.1f}s).")
+
+    nonce = str(auth_envelope["nonce"])
+    if not nonce:
+        raise InvalidSignatureError("Owner authorization nonce must be non-empty.")
+
+    try:
+        public_key = load_public_key(row["public_key_b64"])
+        signature = base64.b64decode(auth_envelope["signature"].encode("ascii"), validate=True)
+        body = _envelope_body(auth_envelope)
+        public_key.verify(signature, canonical_json(body))
+    except (InvalidSignature, ValueError, TypeError) as exc:
+        log_event(
+            conn,
+            actor=owner_id,
+            action="registration_rejected",
+            target=expected_agent_id,
+            reason="invalid owner Ed25519 signature",
+            details={"nonce": nonce},
+        )
+        raise InvalidSignatureError(f"Invalid owner signature for '{owner_id}'.") from exc
+
+    expected_payload = {
+        "owner_id": expected_owner.strip(),
+        "agent_id": expected_agent_id.strip(),
+        "role": expected_role.strip().lower(),
+        "skills": sorted(expected_skills),
+        "permissions": sorted(expected_permissions),
+        "public_key_b64": expected_public_key_b64.strip(),
+    }
+    if body["payload"] != expected_payload:
+        log_event(
+            conn,
+            actor=owner_id,
+            action="registration_rejected",
+            target=expected_agent_id,
+            reason="owner authorization payload does not match registration request",
+        )
+        raise InvalidSignatureError("Owner authorization does not match requested agent profile.")
+
+    nonce_sender = f"owner:{owner_id}"
+    try:
+        conn.execute(
+            "INSERT INTO used_nonces (sender_id, nonce, seen_at) VALUES (?, ?, ?)",
+            (nonce_sender, nonce, current_time),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        log_event(
+            conn,
+            actor=owner_id,
+            action="registration_rejected",
+            target=expected_agent_id,
+            reason="replayed owner authorization nonce",
+            details={"nonce": nonce},
+        )
+        raise ReplayError(f"Replayed owner authorization nonce '{nonce}'.") from exc
+
+    return body
 
 
 def _envelope_body(envelope: dict[str, Any]) -> dict[str, Any]:

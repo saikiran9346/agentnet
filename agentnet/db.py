@@ -20,16 +20,23 @@ def init_db(conn: sqlite3.Connection) -> None:
     """Create core tables if they do not exist yet."""
     conn.executescript(
         """
+        CREATE TABLE IF NOT EXISTS owners (
+            owner_id       TEXT PRIMARY KEY,
+            public_key_b64 TEXT NOT NULL,
+            created_at     REAL NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS agents (
-            agent_id        TEXT PRIMARY KEY,
-            owner           TEXT NOT NULL,
-            role            TEXT NOT NULL,
-            skills_json     TEXT NOT NULL,
+            agent_id         TEXT PRIMARY KEY,
+            owner            TEXT NOT NULL,
+            role             TEXT NOT NULL,
+            skills_json      TEXT NOT NULL,
             permissions_json TEXT NOT NULL,
-            public_key_b64  TEXT NOT NULL,
-            reputation      REAL NOT NULL,
-            status          TEXT NOT NULL DEFAULT 'active',
-            created_at      REAL NOT NULL
+            public_key_b64   TEXT NOT NULL,
+            reputation       REAL NOT NULL,
+            status           TEXT NOT NULL DEFAULT 'active',
+            created_at       REAL NOT NULL,
+            FOREIGN KEY (owner) REFERENCES owners(owner_id)
         );
 
         CREATE TABLE IF NOT EXISTS used_nonces (

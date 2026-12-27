@@ -1,16 +1,19 @@
-"""Command-line interface for AgentNet (Phase 1: identity and registry)."""
+"""Command-line interface for AgentNet."""
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
 
-from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
-
 from agentnet.audit import latest_hash, verify_chain
-from agentnet.crypto import generate_keypair
+from agentnet.crypto import (
+    generate_keypair,
+    load_private_key_pem,
+    private_key_to_pem,
+    sign_owner_authorization,
+)
 from agentnet.db import DEFAULT_DB_PATH, connect, init_db
-from agentnet.registry import STARTING_REPUTATION, list_agents, register_agent
+from agentnet.registry import STARTING_REPUTATION, enroll_owner, list_agents, list_owners, register_agent
 
 
 def _split_csv(value: str) -> list[str]:
@@ -29,29 +32,66 @@ def cmd_init(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_register(args: argparse.Namespace) -> int:
+def cmd_enroll_owner(args: argparse.Namespace) -> int:
     conn = connect(args.db)
     init_db(conn)
     priv, pub_b64 = generate_keypair()
+    owner = enroll_owner(conn, owner_id=args.owner_id, public_key_b64=pub_b64)
+    key_path = Path(args.key_out)
+    key_path.write_bytes(private_key_to_pem(priv))
+    print(f"Enrolled owner {owner['owner_id']}. Private key saved to {key_path} (gitignored; keep secret).")
+    _print_tip(conn)
+    return 0
+
+
+def cmd_owners(args: argparse.Namespace) -> int:
+    conn = connect(args.db)
+    init_db(conn)
+    owners = list_owners(conn)
+    if not owners:
+        print("No owners enrolled.")
+    else:
+        for o in owners:
+            print(f"{o['owner_id']:<16} pubkey={o['public_key_b64'][:16]}...")
+    _print_tip(conn)
+    return 0
+
+
+def cmd_register(args: argparse.Namespace) -> int:
+    conn = connect(args.db)
+    init_db(conn)
+    owner_key_path = Path(args.owner_key)
+    owner_priv = load_private_key_pem(owner_key_path.read_bytes())
+
+    priv, pub_b64 = generate_keypair()
+    skills = _split_csv(args.skills)
+    permissions = _split_csv(args.permissions)
+    auth = sign_owner_authorization(
+        owner_priv,
+        owner_id=args.owner,
+        agent_id=args.agent_id,
+        role=args.role,
+        skills=skills,
+        permissions=permissions,
+        agent_public_key_b64=pub_b64,
+    )
     agent = register_agent(
         conn,
         agent_id=args.agent_id,
         owner=args.owner,
         role=args.role,
-        skills=_split_csv(args.skills),
-        permissions=_split_csv(args.permissions),
+        skills=skills,
+        permissions=permissions,
         public_key_b64=pub_b64,
+        owner_auth=auth,
         reputation=args.reputation,
     )
     if args.key_out:
         key_path = Path(args.key_out)
-        key_bytes = priv.private_bytes(
-            encoding=Encoding.PEM,
-            format=PrivateFormat.PKCS8,
-            encryption_algorithm=NoEncryption(),
-        )
-        key_path.write_bytes(key_bytes)
-        print(f"Saved private key to {key_path} (gitignored; do not share or commit).")
+        key_path.write_bytes(private_key_to_pem(priv))
+        print(f"Saved agent private key to {key_path} (gitignored; never passed to sandboxed code).")
+    else:
+        print("Agent private key was NOT saved to disk (discarded when this command exits).")
 
     print(
         f"Registered {agent['agent_id']} (owner={agent['owner']}, role={agent['role']}, "
@@ -95,14 +135,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init", help="Initialize the SQLite database.")
     p_init.set_defaults(func=cmd_init)
 
-    p_reg = sub.add_parser("register", help="Register a new agent with an Ed25519 keypair.")
+    p_owner = sub.add_parser("enroll-owner", help="Operator action: enroll an owner with an Ed25519 keypair.")
+    p_owner.add_argument("--id", dest="owner_id", required=True)
+    p_owner.add_argument("--key-out", required=True, help="Where to save the owner's private key (.key).")
+    p_owner.set_defaults(func=cmd_enroll_owner)
+
+    p_owners = sub.add_parser("owners", help="List enrolled owners.")
+    p_owners.set_defaults(func=cmd_owners)
+
+    p_reg = sub.add_parser("register", help="Register a new agent with an owner-signed authorization.")
     p_reg.add_argument("--id", dest="agent_id", required=True)
     p_reg.add_argument("--owner", required=True)
+    p_reg.add_argument("--owner-key", required=True, help="Path to the owner's private key (.key).")
     p_reg.add_argument("--role", required=True)
     p_reg.add_argument("--skills", default="")
     p_reg.add_argument("--permissions", default="")
     p_reg.add_argument("--reputation", type=float, default=STARTING_REPUTATION)
-    p_reg.add_argument("--key-out", default=None, help="Optional path to save private key (.key).")
+    p_reg.add_argument("--key-out", default=None, help="Optional path to save agent private key (.key).")
     p_reg.set_defaults(func=cmd_register)
 
     p_agents = sub.add_parser("agents", help="List registered agents.")

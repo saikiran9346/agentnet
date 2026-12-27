@@ -17,5 +17,8 @@ An honest record of what AI generated, what went wrong, and what I changed or re
 ## Phase 1: Identity and Registry (27 Dec 2026)
 
 - **Generated:** `.gitignore`, `requirements.txt`, `agentnet/__init__.py`, `agentnet/db.py`, `agentnet/audit.py`, `agentnet/crypto.py`, `agentnet/registry.py`, `agentnet/cli.py`, `tests/test_crypto.py`.
-- **Issues / fixes:** None during implementation; all 6 Phase 1 pytest checks and the CLI smoke test passed on the first run.
-- **Changed / rejected by user:** *(none yet)*
+- **Issues / fixes:**
+  - In initial Phase 1, `register_agent()` accepted any unverified `owner` string. After the user asked to check this, I added an `owners` table, operator `enroll_owner()` / `enroll-owner` CLI command, and required owner-signed authorization (`sign_owner_authorization` / `verify_owner_authorization`) with nonce replay protection and exact profile matching.
+  - Added explicit test proving Ed25519 signature verification fails if any of `sender_id`, `msg_type`, `payload`, `nonce`, or `timestamp` is modified.
+  - Updated CLI `register` output to explicitly state when the agent private key is discarded (not saved) vs. written to `--key-out`.
+- **Changed / rejected by user:** Required owner key enrollment + signed owner authorization before starting Phase 2.

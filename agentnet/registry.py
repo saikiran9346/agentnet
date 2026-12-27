@@ -1,4 +1,4 @@
-"""Agent profile registry (no private keys stored in the database)."""
+"""Owner enrollment and agent profile registry (no private keys stored in SQLite)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from agentnet.audit import log_event
+from agentnet.crypto import verify_owner_authorization
 
 STARTING_REPUTATION = 30.0
 VALID_STATUSES = ("active", "stopped")
@@ -31,6 +32,64 @@ def _clean_tags(values: list[str] | tuple[str, ...] | set[str]) -> list[str]:
     return sorted({str(v).strip().lower() for v in values if str(v).strip()})
 
 
+def enroll_owner(
+    conn: sqlite3.Connection,
+    *,
+    owner_id: str,
+    public_key_b64: str,
+) -> dict[str, Any]:
+    """Operator-only action: enroll an owner's Ed25519 public key."""
+    owner_id = owner_id.strip()
+    public_key_b64 = public_key_b64.strip()
+    if not owner_id or not public_key_b64:
+        raise ValueError("owner_id and public_key_b64 are required.")
+
+    now = round(time.time(), 6)
+    try:
+        conn.execute(
+            "INSERT INTO owners (owner_id, public_key_b64, created_at) VALUES (?, ?, ?)",
+            (owner_id, public_key_b64, now),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        raise ValueError(f"Owner '{owner_id}' is already enrolled.") from exc
+
+    log_event(
+        conn,
+        actor="operator",
+        action="enroll_owner",
+        target=owner_id,
+        reason="operator enrolled owner public key",
+        timestamp=now,
+    )
+    return {"owner_id": owner_id, "public_key_b64": public_key_b64, "created_at": now}
+
+
+def get_owner(conn: sqlite3.Connection, owner_id: str) -> dict[str, Any] | None:
+    """Fetch one enrolled owner record, or None."""
+    row = conn.execute("SELECT * FROM owners WHERE owner_id = ?", (owner_id,)).fetchone()
+    if row is None:
+        return None
+    return {
+        "owner_id": row["owner_id"],
+        "public_key_b64": row["public_key_b64"],
+        "created_at": float(row["created_at"]),
+    }
+
+
+def list_owners(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """List enrolled owners."""
+    rows = conn.execute("SELECT * FROM owners ORDER BY owner_id ASC").fetchall()
+    return [
+        {
+            "owner_id": r["owner_id"],
+            "public_key_b64": r["public_key_b64"],
+            "created_at": float(r["created_at"]),
+        }
+        for r in rows
+    ]
+
+
 def register_agent(
     conn: sqlite3.Connection,
     *,
@@ -40,9 +99,10 @@ def register_agent(
     skills: list[str] | tuple[str, ...] | set[str],
     permissions: list[str] | tuple[str, ...] | set[str],
     public_key_b64: str,
+    owner_auth: dict[str, Any],
     reputation: float = STARTING_REPUTATION,
 ) -> dict[str, Any]:
-    """Register a new agent profile and log the action."""
+    """Register a new agent profile after verifying its owner's Ed25519 signature."""
     agent_id = agent_id.strip()
     owner = owner.strip()
     role = role.strip().lower()
@@ -51,8 +111,19 @@ def register_agent(
 
     clean_skills = _clean_tags(skills)
     clean_perms = _clean_tags(permissions)
-    now = round(time.time(), 6)
 
+    verify_owner_authorization(
+        conn,
+        owner_auth,
+        expected_owner=owner,
+        expected_agent_id=agent_id,
+        expected_role=role,
+        expected_skills=clean_skills,
+        expected_permissions=clean_perms,
+        expected_public_key_b64=public_key_b64.strip(),
+    )
+
+    now = round(time.time(), 6)
     try:
         conn.execute(
             """
@@ -81,7 +152,7 @@ def register_agent(
         actor="registry",
         action="register_agent",
         target=agent_id,
-        reason=f"registered {role} owned by {owner}",
+        reason=f"registered {role} with verified owner signature from {owner}",
         details={"skills": clean_skills, "permissions": clean_perms, "reputation": float(reputation)},
         timestamp=now,
     )
